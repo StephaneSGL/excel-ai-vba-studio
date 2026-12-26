@@ -96,11 +96,33 @@ function borderFromCss(value) {
   return [style, color];
 }
 
+function firstFontFamily(value) {
+  const css = value.trim();
+  if (css[0] !== '"' && css[0] !== "'") return css.split(',')[0].trim();
+  let family = '';
+  for (let index = 1; index < css.length; index += 1) {
+    if (css[index] === css[0]) break;
+    if (css[index] !== '\\') { family += css[index]; continue; }
+    index += 1;
+    const hex = /^[0-9a-f]{1,6}/i.exec(css.slice(index));
+    if (hex) {
+      const point = Number.parseInt(hex[0], 16);
+      family += point > 0 && point <= 0x10ffff && (point < 0xd800 || point > 0xdfff)
+        ? String.fromCodePoint(point) : '\ufffd';
+      index += hex[0].length - 1;
+      if (/[\t\n\f\r ]/.test(css[index + 1] || '')) index += 1;
+    } else if (index < css.length) {
+      family += css[index];
+    }
+  }
+  return family;
+}
+
 function styleFromCell(cell) {
   const computed = window.getComputedStyle(cell);
   const style = {};
   const font = {};
-  const fontFamily = computed.fontFamily.split(',')[0]?.replace(/^["']|["']$/g, '').trim();
+  const fontFamily = firstFontFamily(computed.fontFamily);
   if (fontFamily) font.name = fontFamily;
   const fontSize = parseFontSize(computed.fontSize);
   if (fontSize) font.size = fontSize;
@@ -173,6 +195,13 @@ function escapeHtml(text) {
     .replace(/"/g, '&quot;');
 }
 
+function quoteCssString(value) {
+  return `"${String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/[\u0000-\u001f\u007f]/g, character => `\\${character.charCodeAt(0).toString(16)} `)}"`;
+}
+
 function borderSideToCss(side) {
   if (!side || !side[0]) return null;
   const [styleName, color] = side;
@@ -191,7 +220,7 @@ function styleToCss(style, defaultStyle) {
   const font = style.font || {};
   const defaultFont = defaultStyle.font || {};
   if (font.name && font.name !== defaultFont.name) {
-    parts.push(`font-family:${font.name}`);
+    parts.push(`font-family:${quoteCssString(font.name)}`);
   }
   if (font.size && font.size !== defaultFont.size) {
     parts.push(`font-size:${font.size}pt`);
@@ -236,7 +265,7 @@ function styleToCss(style, defaultStyle) {
 
 function formatCellHtml(text, style, defaultStyle, extraAttrs = '') {
   const css = styleToCss(style, defaultStyle);
-  const styleAttr = css ? ` style="${css}"` : '';
+  const styleAttr = css ? ` style="${escapeHtml(css)}"` : '';
   const body = style.textwrap
     ? escapeHtml(text)
     : escapeHtml(text).replace(/\n/g, '<br>');
@@ -417,19 +446,66 @@ export function parseHtmlClipboardTable(
   };
 }
 
+const CLIPBOARD_TABLE_TAGS = new Set([
+  'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH',
+  'SPAN', 'DIV', 'P', 'B', 'STRONG', 'I', 'EM', 'U', 'S', 'STRIKE', 'DEL', 'BR', 'FONT',
+]);
+
+const CLIPBOARD_STYLE_PROPERTIES = [
+  'font-family', 'font-size', 'font-weight', 'font-style',
+  'color', 'background-color', 'text-decoration', 'text-decoration-line',
+  'text-align', 'vertical-align', 'white-space',
+  'border-top', 'border-right', 'border-bottom', 'border-left',
+];
+
+function sanitizeClipboardTable(table) {
+  const sanitized = document.createElement('table');
+  const pending = [{ source: table, target: sanitized }];
+  while (pending.length > 0) {
+    const { source, target } = pending.pop();
+    // Assign only non-resource style properties through the CSSOM. Never copy
+    // arbitrary attributes, selectors, active elements or external stylesheets.
+    CLIPBOARD_STYLE_PROPERTIES.forEach((property) => {
+      const value = source.style.getPropertyValue(property);
+      if (value) target.style.setProperty(property, value);
+    });
+    for (const attribute of ['rowspan', 'colspan']) {
+      const value = source.getAttribute(attribute);
+      if (value !== null) target.setAttribute(attribute, value);
+    }
+    for (const child of source.childNodes) {
+      if (child.nodeType === 3) {
+        target.appendChild(document.createTextNode(child.nodeValue || ''));
+      } else if (child.nodeType === 1 && CLIPBOARD_TABLE_TAGS.has(child.tagName)
+        && child.namespaceURI === 'http://www.w3.org/1999/xhtml') {
+        const copy = document.createElement(child.tagName.toLowerCase());
+        target.appendChild(copy);
+        pending.push({ source: child, target: copy });
+      }
+    }
+  }
+  return sanitized;
+}
+
 export function parseHtmlClipboard(html) {
   if (!html) return null;
   if (html.length > MAX_HTML_CLIPBOARD_CHARACTERS) {
     rejectHtmlClipboard('HTML clipboard payload exceeds the input limit');
   }
   validateHtmlMarkupBudget(html);
+  // Template contents remain inert, including images, styles and handlers.
+  // Only a bounded, allowlisted copy is ever attached for style measurement.
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  validateTableDomSize(template.content, MAX_HTML_CLIPBOARD_DOM_NODES);
+  const sourceTable = template.content.querySelector('table');
+  if (!sourceTable) return null;
+  const table = sanitizeClipboardTable(sourceTable);
   const container = document.createElement('div');
   container.style.cssText = 'position:fixed;left:-10000px;top:-10000px;visibility:hidden;pointer-events:none;';
-  container.innerHTML = html;
+  container.appendChild(table);
   document.body.appendChild(container);
   try {
-    const table = container.querySelector('table');
-    if (!table) return null;
     return parseHtmlClipboardTable(table);
   } finally {
     document.body.removeChild(container);

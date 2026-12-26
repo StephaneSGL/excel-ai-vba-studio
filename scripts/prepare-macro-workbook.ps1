@@ -7,7 +7,10 @@ param(
     [string]$ComponentFileBase64,
 
     [Parameter(Mandatory = $true)]
-    [string]$SourceBase64
+    [string]$SourceBase64,
+
+    [ValidatePattern('^[a-f0-9]{64}$')]
+    [string]$ExpectedSourceSha256
 )
 
 Set-StrictMode -Version 2.0
@@ -315,6 +318,9 @@ if (Test-Path -LiteralPath $stagingPath) {
     throw "Le fichier temporaire existe deja : $stagingPath"
 }
 $sourceSha256Before = Get-Sha256 $sourcePath
+if ($ExpectedSourceSha256 -and $sourceSha256Before -cne $ExpectedSourceSha256) {
+    throw 'Le classeur source a change depuis la confirmation. Relancez la demande.'
+}
 
 $excel = $null
 $workbooks = $null

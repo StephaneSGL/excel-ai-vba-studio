@@ -41,11 +41,7 @@ import {
 	type WorkbookObjectDesignToolInput
 } from './types';
 import type { ExcelAiVbaWorkbookService } from './workbookService';
-import {
-	assertNoReparsePointChain,
-	canonicalizeWorkbookUri,
-	pathIsInside
-} from './security';
+import { ToolMutationConsent } from './toolMutationConsent';
 
 const MAX_OPERATIONS = 100;
 const MAX_SERIES = 255;
@@ -695,46 +691,17 @@ export function registerWorkbookObjectLanguageModelTool(
 ): void {
 	const runtime = vscode as typeof vscode & LanguageModelConstructors & { lm?: LanguageModelApi };
 	if (!runtime.lm?.registerTool) return;
+	const consent = new ToolMutationConsent(service, 'workbookDesign');
 	const tool = {
 		async prepareInvocation(options: { input?: unknown }) {
 			const input = parseWorkbookObjectToolInput(options?.input);
-			const resolvedUri = await service.resolveToolWorkbookUri(input);
-			if (!resolvedUri) {
-				throw new Error('Aucun classeur XLSX ou XLSM local unique ne peut recevoir les objets demandés.');
-			}
-			await assertNoReparsePointChain(resolvedUri.fsPath);
-			const canonicalUri = await canonicalizeWorkbookUri(resolvedUri);
-			const canonicalPath = canonicalUri.fsPath;
-			const insideWorkspace = (vscode.workspace.workspaceFolders ?? []).some(folder => (
-				folder.uri.scheme === 'file'
-				&& !folder.uri.authority
-				&& pathIsInside(canonicalPath, folder.uri.fsPath)
-			));
-			const operationSummary = [...new Set(input.operations.map(operation => operation.kind))].join(', ');
-			const scopeWarning = insideWorkspace
-				? 'La cible se trouve dans l’espace de travail ouvert.'
-				: 'Attention : la cible se trouve hors de l’espace de travail ouvert.';
-			return {
-				invocationMessage: `Modification transactionnelle des tableaux et graphiques dans ${path.basename(canonicalPath)}`,
-				confirmationMessages: {
-					title: `Modifier ${path.basename(canonicalPath)} ?`,
-					message: [
-						`${input.operations.length} opération(s) avec effet de bord : ${operationSummary}.`,
-						`Chemin canonique complet : ${canonicalPath}`,
-						scopeWarning,
-						'Une sauvegarde persistante et une vérification transactionnelle seront créées avant remplacement.'
-					].join('\n\n')
-				}
-			};
+			return await consent.prepare(input, { operations: input.operations });
 		},
 		async invoke(options: { input?: unknown }, cancellationToken?: vscode.CancellationToken): Promise<unknown> {
 			if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
 			const input = parseWorkbookObjectToolInput(options?.input);
-			const workbookUri = await service.resolveToolWorkbookUri(input);
-			if (!workbookUri) throw new Error('Aucun classeur XLSX ou XLSM local unique ne peut recevoir les objets demandés.');
-			await assertNoReparsePointChain(workbookUri.fsPath);
-			const canonicalUri = await canonicalizeWorkbookUri(workbookUri);
-			const result = await service.designWorkbookObjectsFromTool(canonicalUri, input.operations, cancellationToken);
+			const authorization = await consent.authorize(input, { operations: input.operations }, cancellationToken);
+			const result = await service.designWorkbookObjectsFromTool(authorization.workbookUri, input.operations, cancellationToken, authorization);
 			const Result = runtime.LanguageModelToolResult;
 			const TextPart = runtime.LanguageModelTextPart;
 			if (!Result || !TextPart) throw new Error('Les types Language Model Tool ne sont pas disponibles dans cette version de VS Code.');

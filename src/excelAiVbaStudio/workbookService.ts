@@ -1,3 +1,4 @@
+import type { ToolMutationAuthorization } from './toolMutationConsent';
 import { createHash, randomUUID } from 'crypto';
 import { execFile, spawn } from 'child_process';
 import * as fs from 'fs';
@@ -386,8 +387,10 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		context: ExportContext,
 		file: string,
 		source: string,
-		persistSourceFile = false
+		persistSourceFile = false,
+		authorization?: ToolMutationAuthorization
 	): Promise<VbaWritebackResult> {
+		await authorization?.assertUnchanged();
 		const sourcePath = path.join(context.paths.vbaDirectory, path.basename(file));
 		if (
 			path.basename(file) !== file ||
@@ -423,7 +426,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		const result = await this.vbaWritebackService.applySource(
 			context,
 			file,
-			source
+			source,
+			authorization?.workbookSha256
 		);
 		if (persistSourceFile && sourceExists) {
 			await fs.promises.writeFile(sourcePath, source, 'utf8');
@@ -435,12 +439,15 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		workbookUri: vscode.Uri,
 		file: string,
 		source: string,
-		cancellationToken?: vscode.CancellationToken
+		cancellationToken?: vscode.CancellationToken,
+		authorization?: ToolMutationAuthorization
 	): Promise<VbaToolWriteResult> {
 		if (cancellationToken?.isCancellationRequested) {
 			throw new vscode.CancellationError();
 		}
 		const canonicalUri = await canonicalizeWorkbookUri(workbookUri);
+		if (authorization && authorization.workbookUri.fsPath !== canonicalUri.fsPath) throw new Error('La cible ne correspond pas à la confirmation IA.');
+		await authorization?.assertUnchanged();
 		assertNotManagedBackupPath(canonicalUri.fsPath);
 		await assertOoxmlPackageUnsignedForMutation(canonicalUri.fsPath);
 		if (!(await this.ensureActiveWorkbookIsSaved(canonicalUri))) {
@@ -457,7 +464,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 				canonicalUri,
 				file,
 				source,
-				cancellationToken
+				cancellationToken,
+				authorization
 			);
 		}
 		if (workbookExtension !== '.xlsm' && workbookExtension !== '.xlam') {
@@ -479,7 +487,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			contextResult,
 			file,
 			source,
-			true
+			true,
+			authorization
 		);
 		return {
 			targetWorkbookPath: canonicalUri.fsPath,
@@ -495,12 +504,15 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 	async designVbaFromTool(
 		workbookUri: vscode.Uri,
 		operations: VbaDesignToolInput['operations'],
-		cancellationToken?: vscode.CancellationToken
+		cancellationToken?: vscode.CancellationToken,
+		authorization?: ToolMutationAuthorization
 	): Promise<VbaDesignToolResult> {
 		if (cancellationToken?.isCancellationRequested) {
 			throw new vscode.CancellationError();
 		}
 		const canonicalUri = await canonicalizeWorkbookUri(workbookUri);
+		if (authorization && authorization.workbookUri.fsPath !== canonicalUri.fsPath) throw new Error('La cible ne correspond pas à la confirmation IA.');
+		await authorization?.assertUnchanged();
 		assertNotManagedBackupPath(canonicalUri.fsPath);
 		await assertOoxmlPackageUnsignedForMutation(canonicalUri.fsPath);
 		if (!(await this.ensureActiveWorkbookIsSaved(canonicalUri))) {
@@ -527,7 +539,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			throw new Error('Le projet VBA n’a pas pu être préparé.');
 		}
 
-		const expectedWorkbookSha256 = await hashFileSha256(canonicalUri.fsPath);
+		await authorization?.assertUnchanged();
+		const expectedWorkbookSha256 = authorization?.workbookSha256 ?? await hashFileSha256(canonicalUri.fsPath);
 		await assertOoxmlPackageUnsignedForMutation(canonicalUri.fsPath);
 		const { exportsRoot } = await this.ensureStorage();
 		const requestDirectory = await assertOwnedDirectory(
@@ -709,12 +722,15 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 	async designWorkbookObjectsFromTool(
 		workbookUri: vscode.Uri,
 		operations: WorkbookObjectDesignToolInput['operations'],
-		cancellationToken?: vscode.CancellationToken
+		cancellationToken?: vscode.CancellationToken,
+		authorization?: ToolMutationAuthorization
 	): Promise<WorkbookObjectDesignToolResult> {
 		if (cancellationToken?.isCancellationRequested) {
 			throw new vscode.CancellationError();
 		}
 		const canonicalUri = await canonicalizeWorkbookUri(workbookUri);
+		if (authorization && authorization.workbookUri.fsPath !== canonicalUri.fsPath) throw new Error('La cible ne correspond pas à la confirmation IA.');
+		await authorization?.assertUnchanged();
 		assertNotManagedBackupPath(canonicalUri.fsPath);
 		const workbookExtension = path
 			.extname(canonicalUri.fsPath)
@@ -731,7 +747,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			);
 		}
 
-		const expectedWorkbookSha256 = await hashFileSha256(canonicalUri.fsPath);
+		await authorization?.assertUnchanged();
+		const expectedWorkbookSha256 = authorization?.workbookSha256 ?? await hashFileSha256(canonicalUri.fsPath);
 		const nativeOperations = operations.map(operation => {
 			switch (operation.kind) {
 				case 'createWorksheetTable':
@@ -810,7 +827,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		sourceUri: vscode.Uri,
 		file: string,
 		source: string,
-		cancellationToken?: vscode.CancellationToken
+		cancellationToken?: vscode.CancellationToken,
+		authorization?: ToolMutationAuthorization
 	): Promise<VbaToolWriteResult> {
 		const componentExtension = path
 			.extname(file)
@@ -829,6 +847,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			);
 		}
 
+		await authorization?.assertUnchanged();
 		const sourcePath = sourceUri.fsPath;
 		await assertOoxmlPackageUnsignedForMutation(sourcePath);
 		const expectedTargetPath = path.join(
@@ -849,7 +868,9 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 				'-ComponentFileBase64',
 				Buffer.from(file, 'utf8').toString('base64'),
 				'-SourceBase64',
-				Buffer.from(source, 'utf8').toString('base64')
+				Buffer.from(source, 'utf8').toString('base64'),
+				'-ExpectedSourceSha256',
+				authorization?.workbookSha256 ?? await hashFileSha256(sourcePath)
 			],
 			path.dirname(sourcePath),
 			{
@@ -1246,6 +1267,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 				activeTabGroup?: { activeTab?: { input?: unknown; isDirty?: boolean } };
 			};
 		};
+		let matchingTab: { isDirty?: boolean } | undefined;
 		for (const group of vscodeWindow.tabGroups?.all || []) {
 			for (const tab of group.tabs || []) {
 				const tabUri = getUriFromTabInput(tab.input);
@@ -1253,11 +1275,15 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 					tabUri?.scheme === 'file' &&
 					sameFile(tabUri.fsPath, uri.fsPath)
 				) {
-					return tab;
+					// A second, clean view must not hide unsaved target changes.
+					if (tab.isDirty) {
+						return tab;
+					}
+					matchingTab = tab;
 				}
 			}
 		}
-		return undefined;
+		return matchingTab;
 	}
 
 	private async ensureActiveWorkbookIsSaved(workbookUri: vscode.Uri): Promise<boolean> {
@@ -1266,17 +1292,30 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			return true;
 		}
 
+		let savedTarget = false;
 		try {
-			await vscode.commands.executeCommand('workbench.action.files.save');
+			// The active editor may be an exported VBA source for another workbook.
+			// workspace.save is URI-bound (stable since VS Code 1.86); never use
+			// the targetless Save command or saveAll as a fallback here.
+			const savedUri = await vscode.workspace.save(workbookUri);
+			savedTarget = Boolean(
+				savedUri?.scheme === workbookUri.scheme &&
+				savedUri.authority === workbookUri.authority &&
+				sameFile(savedUri.fsPath, workbookUri.fsPath)
+			);
 		} catch (error) {
 			this.outputChannel.appendLine(
 				`[export] Échec de la sauvegarde préalable : ${String(error)}`
 			);
 		}
 
-		for (let attempt = 0; attempt < 20; attempt++) {
-			if (!this.findOpenTabForUri(workbookUri)?.isDirty) {
+		for (let attempt = 0; savedTarget && attempt < 20; attempt++) {
+			const savedTab = this.findOpenTabForUri(workbookUri);
+			if (savedTab?.isDirty === false) {
 				return true;
+			}
+			if (!savedTab) {
+				break;
 			}
 			await new Promise(resolve => setTimeout(resolve, 100));
 		}

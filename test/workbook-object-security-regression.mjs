@@ -11,6 +11,7 @@ const [
   officeContent,
   officeProvider,
   objectTool,
+  mutationConsent,
   nativeDiff,
   chartReader,
   nativeScript,
@@ -22,6 +23,7 @@ const [
   read('src/provider/handlers/officeContent.ts'),
   read('src/provider/officeViewerProvider.ts'),
   read('src/excelAiVbaStudio/workbookObjectTool.ts'),
+  read('src/excelAiVbaStudio/toolMutationConsent.ts'),
   read('src/react/view/excel/native_edit_diff.ts'),
   read('src/react/view/excel/chart-ooxml-reader.ts'),
   read('scripts/office-ai-apply-edits.ps1'),
@@ -64,10 +66,14 @@ assert.ok(
   'virtual Office files must be size-checked before the provider reads them into memory',
 );
 
-assert.match(objectTool, /confirmationMessages/);
-assert.match(objectTool, /Chemin canonique complet/);
-assert.match(objectTool, /canonicalizeWorkbookUri/);
-assert.match(objectTool, /hors de l’espace de travail/);
+assert.match(objectTool, /new ToolMutationConsent\(service, 'workbookDesign'\)/);
+assert.match(objectTool, /consent\.prepare\(input/);
+assert.match(objectTool, /consent\.authorize\(input/);
+assert.match(mutationConsent, /confirmationMessages/);
+assert.match(mutationConsent, /canonicalizeWorkbookUri/);
+assert.match(mutationConsent, /JSON\.stringify\(sourcePath\)/);
+assert.match(mutationConsent, /JSON\.stringify\(targetPath\)/);
+assert.match(mutationConsent, /hors de l’espace de travail/);
 assert.match(objectTool, /MAX_WORKBOOK_OBJECT_TRANSACTION_CELLS/);
 assert.match(nativeDiff, /preserveAnchor:\s*true/);
 assert.match(nativeDiff, /preserveSeries:\s*true/);

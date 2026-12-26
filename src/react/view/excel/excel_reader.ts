@@ -6,6 +6,17 @@ import {
     type SheetTableData,
 } from '../../../common/excelWorkbookObjects';
 import { decodeCsvBuffer } from './csvEncoding';
+import { parseBoundedDelimited } from './bounded_delimited';
+import {
+    SPREADSHEET_LIMITS,
+    SpreadsheetBudget,
+    assertSpreadsheetDimensions,
+    assertSpreadsheetState,
+    inspectWorksheetSemantics,
+    spreadsheetAddress,
+    spreadsheetLimit,
+    spreadsheetRange,
+} from './spreadsheet_limits';
 import { DEFAULT_ROW_HEIGHT_PX, excelFreezeToExpr, excelRowHeightToPx, readAutofilterRef } from './excel_meta';
 import {
     normalizeOoxmlRelationshipTargets,
@@ -275,9 +286,6 @@ const expandSizeForMerge = (merge: string, size: { maxRow: number; maxCols: numb
 
 type SheetJsUtils = typeof import('xlsx')['utils'];
 
-const readSheetJsMerges = (worksheet: XLSX.WorkSheet, utils: SheetJsUtils) => (worksheet['!merges'] ?? [])
-    .map(merge => utils.encode_range(merge));
-
 const expandSizeForSheetJsMerge = (merge: XLSX.Range, size: { maxRow: number; maxCols: number }) => {
     size.maxRow = Math.max(size.maxRow, merge.e.r + 1);
     size.maxCols = Math.max(size.maxCols, merge.e.c + 1);
@@ -365,10 +373,17 @@ const prepareExcelJsWorkbook = async (buffer: ArrayBuffer) => {
     const sortStateXmlMap =
         new Map<number, ReturnType<typeof readWorksheetSortStateXml>>();
     let changed = false;
+    const semanticBudget = new SpreadsheetBudget();
     const packageHasChartParts = Object.keys(zip.files)
         .some(name => /^xl\/charts\//i.test(name) && !zip.files[name].dir);
 
     for (const [name, entry] of Object.entries(zip.files)) {
+        // ExcelJS uses an unanchored worksheet filename match. Refuse aliases
+        // (including non-XML suffixes) before the XML-only preflight filter.
+        if (!entry.dir && /xl\/worksheets\/sheet\d+\.xml/.test(name)
+            && !/^xl\/worksheets\/sheet\d+\.xml$/.test(name)) {
+            spreadsheetLimit('ambiguous worksheet part path');
+        }
         if (
             entry.dir
             || (!name.toLowerCase().endsWith('.xml')
@@ -385,6 +400,11 @@ const prepareExcelJsWorkbook = async (buffer: ArrayBuffer) => {
         const normalized = name.toLowerCase().endsWith('.rels')
             ? normalizeOoxmlRelationshipTargets(prefixed.xml, name)
             : { xml: prefixed.xml, changed: false };
+        if (/^xl\/worksheets\/[^/]+\.xml$/i.test(name)) {
+            inspectWorksheetSemantics(normalized.xml, semanticBudget);
+        } else if (name.toLowerCase() === 'xl/sharedstrings.xml') {
+            semanticBudget.text(normalized.xml);
+        }
         if (prefixed.changed || normalized.changed) {
             zip.file(name, normalized.xml);
             changed = true;
@@ -422,6 +442,7 @@ const prepareExcelJsWorkbook = async (buffer: ArrayBuffer) => {
 const convertExcelJsWorksheet = (
     worksheet: ExcelJS.Worksheet,
     workbook: ExcelJS.Workbook,
+    budget: SpreadsheetBudget,
 ): Pick<
     SheetData,
     'rows' | 'cols' | 'styles' | 'merges' | 'freeze' | 'autofilter' | 'tables' | 'hyperlinks'
@@ -437,26 +458,36 @@ const convertExcelJsWorksheet = (
     const sheetProtection = readWorksheetProtection(worksheet);
     let maxCols = 0;
     let maxRow = 0;
-
-    worksheet.eachRow({ includeEmpty: true }, (row, rowNumber) => {
-        if (!row) return;
-        const ri = rowNumber - 1;
+    budget.sheet();
+    assertSpreadsheetDimensions(worksheet.rowCount, worksheet.columnCount);
+    // Traverse the existing sparse storage, including styled blank cells.
+    // includeEmpty materializes every hole; eachRow/eachCell without it drops
+    // blank formatting that the editor must preserve.
+    const sparseRows = (worksheet as unknown as { _rows: ExcelJS.Row[] })._rows;
+    if (!Array.isArray(sparseRows)) spreadsheetLimit('unsupported worksheet storage');
+    for (const rowKey of Object.keys(sparseRows)) {
+        const row = sparseRows[rowKey] as ExcelJS.Row;
+        if (!row) continue;
+        const ri = row.number - 1;
         applyRowHeight(rows, ri, row);
         if (row.height != null && ri + 1 > maxRow) maxRow = ri + 1;
-        if (row.cellCount === 0) return;
+        if (row.cellCount === 0) continue;
         const cells: Record<number, CellData> = {};
-        row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
-            if (cell.isMerged && cell.address !== cell.master.address) return;
-
-            const ci = colNumber - 1;
+        const sparseCells = (row as unknown as { _cells: ExcelJS.Cell[] })._cells;
+        if (!Array.isArray(sparseCells)) spreadsheetLimit('unsupported row storage');
+        for (const cellKey of Object.keys(sparseCells)) {
+            const cell = sparseCells[cellKey] as ExcelJS.Cell;
+            if (cell.isMerged && cell.address !== cell.master.address) continue;
+            const ci = cell.col - 1;
             const text = formatCellText(cell);
+            budget.cell(text);
             const cellStyle = excelJsCellToStyle(cell, resolveColor);
             const editable = readCellEditableFromExcel(cell, sheetProtected);
             const hl = readCellHyperlink(cell, ri, ci);
             const comment = noteToComment(cell.note);
             const hasHyperlink = Object.keys(hl).length > 0;
             if (comment) comments[cell.address] = comment;
-            if (!text && !cellStyle && editable === undefined && !hasHyperlink && !comment) return;
+            if (!text && !cellStyle && editable === undefined && !hasHyperlink && !comment) continue;
 
             const styleIndex = styleRegistry.add(cellStyle);
             const cellData: CellData = { text };
@@ -470,16 +501,17 @@ const convertExcelJsWorksheet = (
             if (ci + 1 > maxCols) maxCols = ci + 1;
             if (ri + 1 > maxRow) maxRow = ri + 1;
             if (hasHyperlink) hyperlinkParts.push(hl);
-        });
+        }
         if (Object.keys(cells).length > 0) {
             const existing = rows[ri];
             rows[ri] = existing && typeof existing === 'object' && 'height' in existing
                 ? { cells, height: existing.height }
                 : { cells };
         }
-    });
+    }
 
     const merges = readWorksheetMerges(worksheet);
+    merges.forEach(merge => budget.merge(merge));
     const tables = readWorksheetTables(worksheet);
     const sheetSize = { maxRow, maxCols };
     merges.forEach(merge => expandSizeForMerge(merge, sheetSize));
@@ -487,6 +519,7 @@ const convertExcelJsWorksheet = (
     maxCols = sheetSize.maxCols;
 
     const colCount = Math.max(maxCols, worksheet.columnCount || 0);
+    assertSpreadsheetDimensions(maxRow, colCount);
     const cols = buildColsFromWorksheet(worksheet, colCount);
     const styles = styleRegistry.getStyles();
     const sheetExtras = readSheetExtras(worksheet);
@@ -524,6 +557,7 @@ const convertExcelJsWorkbook = (
     const sheets: SheetData[] = [];
     let maxLength = 0;
     let maxCols = 26;
+    const budget = new SpreadsheetBudget();
 
     const chartsBySheetName = new Map(
         (chartInventory?.sheets ?? []).map(item => [item.sheetName.toLocaleLowerCase(), item] as const),
@@ -531,7 +565,7 @@ const convertExcelJsWorkbook = (
     const mappedChartParts = (chartInventory?.sheets ?? []).some(item => item.hasChartParts);
 
     workbook.worksheets.forEach((worksheet, index) => {
-        const converted = convertExcelJsWorksheet(worksheet, workbook);
+        const converted = convertExcelJsWorksheet(worksheet, workbook, budget);
         const chartState = chartsBySheetName.get(worksheet.name.toLocaleLowerCase());
         const fallbackUnmappedChartParts = packageHasChartParts && !mappedChartParts && index === 0;
         const xmlAutofilter = sortStateXmlMap?.get(index);
@@ -573,6 +607,7 @@ const convertExcelJsWorkbook = (
         });
     });
 
+    assertSpreadsheetState(sheets);
     return { sheets, maxLength, maxCols };
 };
 
@@ -582,7 +617,13 @@ const loadWithExcelJs = async (buffer: ArrayBuffer): Promise<ExcelData> => {
         import('@cweijan/exceljs'),
     ]);
     const workbook = new ExcelJSRuntime.Workbook();
-    await workbook.xlsx.load(prepared.excelJsBuffer);
+    // The pinned runtime supports throwing maxRows/maxCols limits, although
+    // its public declaration currently lists only ignoreNodes.
+    const loadOptions: Partial<ExcelJS.XlsxReadOptions> & { maxRows: number; maxCols: number } = {
+        maxRows: SPREADSHEET_LIMITS.rows,
+        maxCols: SPREADSHEET_LIMITS.columns,
+    };
+    await workbook.xlsx.load(prepared.excelJsBuffer, loadOptions);
     return convertExcelJsWorkbook(
         workbook,
         prepared.sortStateXmlMap,
@@ -619,6 +660,7 @@ const formatSheetJsCell = (cell: XLSX.CellObject) => {
 const convertSheetJsWorksheet = (
     worksheet: XLSX.WorkSheet,
     utils: SheetJsUtils,
+    budget = new SpreadsheetBudget(),
 ): Pick<SheetData, 'rows' | 'cols' | 'merges'> => {
     const rows: RowMap = {};
     let maxCols = 0;
@@ -628,33 +670,39 @@ const convertSheetJsWorksheet = (
         return { rows: { len: 0 }, cols: { len: 0 } };
     }
 
-    const range = utils.decode_range(ref);
-    for (let ri = range.s.r; ri <= range.e.r; ri += 1) {
-        const cells: Record<number, CellData> = {};
-        let hasContent = false;
-        for (let ci = range.s.c; ci <= range.e.c; ci += 1) {
-            const addr = utils.encode_cell({ r: ri, c: ci });
-            const cell = worksheet[addr];
-            if (!cell) continue;
-            const text = formatSheetJsCell(cell);
-            if (!text) continue;
-            cells[ci] = { text };
-            hasContent = true;
-            if (ci + 1 > maxCols) maxCols = ci + 1;
-            if (ri + 1 > maxRow) maxRow = ri + 1;
-        }
-        if (hasContent) {
-            rows[ri] = { cells };
-        }
+    const range = spreadsheetRange(ref);
+    for (const addr in worksheet) {
+        if (!Object.prototype.hasOwnProperty.call(worksheet, addr) || addr.startsWith('!')) continue;
+        const { r: ri, c: ci } = spreadsheetAddress(addr);
+        const cell = worksheet[addr] as XLSX.CellObject;
+        const text = formatSheetJsCell(cell);
+        budget.cell(text);
+        if (!text) continue;
+        const row = (rows[ri] ??= { cells: {} });
+        if (typeof row !== 'object') spreadsheetLimit('invalid sparse row');
+        row.cells[ci] = { text };
+        maxCols = Math.max(maxCols, ci + 1);
+        maxRow = Math.max(maxRow, ri + 1);
     }
 
     const sheetSize = { maxRow, maxCols };
-    (worksheet['!merges'] ?? []).forEach(merge => expandSizeForSheetJsMerge(merge, sheetSize));
+    const rawMerges = worksheet['!merges'] ?? [];
+    if (rawMerges.length > SPREADSHEET_LIMITS.merges) spreadsheetLimit('merged ranges');
+    const merges: string[] = [];
+    for (const merge of rawMerges) {
+        assertSpreadsheetDimensions(merge.s.r + 1, merge.s.c + 1);
+        assertSpreadsheetDimensions(merge.e.r + 1, merge.e.c + 1);
+        if (merge.s.r < 0 || merge.s.c < 0) spreadsheetLimit('merged range origin');
+        const ref = utils.encode_range(merge);
+        budget.merge(ref);
+        merges.push(ref);
+        expandSizeForSheetJsMerge(merge, sheetSize);
+    }
     maxRow = sheetSize.maxRow;
     maxCols = sheetSize.maxCols;
 
     const colCount = Math.max(maxCols, range.e.c - range.s.c + 1);
-    const merges = readSheetJsMerges(worksheet, utils);
+    assertSpreadsheetDimensions(maxRow, colCount);
     return {
         rows: { len: maxRow, ...rows },
         cols: { len: colCount, ...buildColsFromSheetJsWorksheet(worksheet, colCount) },
@@ -666,9 +714,11 @@ const convertSheetJsWorkbook = (workbook: XLSX.WorkBook, utils: SheetJsUtils): E
     const sheets: SheetData[] = [];
     let maxLength = 0;
     let maxCols = 26;
+    const budget = new SpreadsheetBudget();
 
     for (const sheetName of workbook.SheetNames) {
-        const converted = convertSheetJsWorksheet(workbook.Sheets[sheetName], utils);
+        budget.sheet();
+        const converted = convertSheetJsWorksheet(workbook.Sheets[sheetName], utils, budget);
         const rowCount = converted.rows?.len ?? 0;
         if (maxLength < rowCount) maxLength = rowCount;
 
@@ -683,6 +733,7 @@ const convertSheetJsWorkbook = (workbook: XLSX.WorkBook, utils: SheetJsUtils): E
         });
     }
 
+    assertSpreadsheetState(sheets);
     return { sheets, maxLength, maxCols };
 };
 
@@ -693,63 +744,35 @@ const loadWithSheetJs = async (buffer: ArrayBuffer): Promise<ExcelData> => {
 };
 
 const loadCsv = async (buffer: ArrayBuffer): Promise<ExcelData> => {
-    let maxCols = 26;
+    const maxCols = 26;
     const emptySheet = { maxCols, sheets: [{ name: 'Sheet1', rows: { len: 0 } }] };
-    let csvStr = decodeCsvBuffer(buffer);
+    // Check before decoding (which can temporarily retain UTF-8 and fallback
+    // buffers), then before any field or cell objects are allocated.
+    if (buffer.byteLength > SPREADSHEET_LIMITS.decodedCharacters * 3) spreadsheetLimit('delimited input bytes');
+    const csvStr = decodeCsvBuffer(buffer);
     if (!csvStr) return emptySheet;
-
-    try {
-        const leadingEmptyRows = csvStr.match(/^(?:\r\n|\n|\r)+/)?.[0].match(/\r\n|\n|\r/g)?.length ?? 0;
-        const csvToParse = leadingEmptyRows > 0 ? csvStr.replace(/^(?:\r\n|\n|\r)+/, '') : csvStr;
-        if (!csvToParse) {
-            return {
-                maxCols,
-                maxLength: leadingEmptyRows,
-                sheets: [{
-                    name: 'Sheet1',
-                    rows: { len: leadingEmptyRows },
-                }],
-            };
+    const processedRows: RowMap = {};
+    const widthSample: string[][] = [];
+    const parsed = parseBoundedDelimited(csvStr, (row, index) => {
+        if (index < MAX_ROWS_TO_CHECK) widthSample.push(row);
+        const cells: Record<number, CellData> = {};
+        for (let column = 0; column < row.length; column += 1) {
+            // Empty fields count toward the budget and dimensions, but do not
+            // need a separate object in the sparse grid.
+            if (row[column] !== '') cells[column] = { text: row[column] };
         }
-        let parseInput = csvToParse;
-        if (!parseInput.includes('\n')) parseInput += '\n';
-        const { inferSchema, initParser } = await import('udsv');
-        const schema = inferSchema(parseInput, { header: () => [] });
-        const rows = initParser(schema).stringArrs(parseInput);
-        const colCount = rows.reduce((max, row) => Math.max(max, row.length), 0);
-
-        const processedRows: RowMap = {};
-        for (let i = 0; i < leadingEmptyRows; i += 1) {
-            processedRows[i] = { cells: {} };
-        }
-        for (let i = 0; i < rows.length; i += 1) {
-            const row = rows[i];
-            const cells: Record<number, CellData> = {};
-            for (let j = 0; j < row.length; j += 1) {
-                cells[j] = { text: row[j] == null ? '' : String(row[j]) };
-                if (j + 1 > maxCols) maxCols = j + 1;
-            }
-            processedRows[i + leadingEmptyRows] = { cells };
-        }
-        const csvRows = [
-            ...Array.from({ length: leadingEmptyRows }, () => [] as string[]),
-            ...rows,
-        ];
-
-        return {
-            maxCols,
-            maxLength: csvRows.length,
-            csvDelimiter: schema.col,
-            sheets: [{
-                name: 'Sheet1',
-                rows: { len: csvRows.length, ...processedRows },
-                cols: { len: colCount, ...buildCsvCols(csvRows, colCount) },
-            }],
-        };
-    } catch (error) {
-        console.error(error);
-        return { maxCols, sheets: [{ name: 'Sheet1', rows: { len: 1, 0: { cells: { 0: { text: error.message } } } } }] };
-    }
+        if (Object.keys(cells).length) processedRows[index] = { cells };
+    });
+    return {
+        maxCols: Math.max(maxCols, parsed.columnCount),
+        maxLength: parsed.rowCount,
+        csvDelimiter: parsed.delimiter,
+        sheets: [{
+            name: 'Sheet1',
+            rows: { len: parsed.rowCount, ...processedRows },
+            cols: { len: parsed.columnCount, ...buildCsvCols(widthSample, parsed.columnCount) },
+        }],
+    };
 };
 
 const isCsvExt = (ext: string) => /csv|tsv/.test(ext.toLowerCase());
