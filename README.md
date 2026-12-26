@@ -79,6 +79,24 @@ Local Linux saves stage the replacement, preserve the source ownership, permissi
 - A read-only **Enterprise Security Center** classifies the selected workbook as restricted, managed, standard, or unknown and explains file, macro/VBA, ActiveX, Protected View, Trusted Location, signature, EFS/OOXML package encryption, Microsoft 365 Cloud Policy, Windows policy, Intune/MDM, and local Microsoft Purview signals.
 - No extension telemetry and no API key management by the extension.
 
+AI mutation tools require confirmation of the exact workbook and operation. The
+confirmation names the source, destination and affected VBA component or workbook
+objects; an XLSX-to-XLSM request explicitly shows the new sibling file. Each
+invocation also requires a modal approval, even when the chat host automatically
+approves tools. Save pending edits first. Changing the target, request or workbook
+contents invalidates the prepared operation and requires a new confirmation.
+Manual VBA editing and XLSM creation remain available through their existing
+transactional paths.
+
+The integrated grid enforces resource limits when importing or restoring workbook
+state: 128 sheets, 100,000 rows per sheet, 16,384 columns, 250,000 imported cells or
+delimited fields in total, 10,000 merged ranges with 250,000 expanded merged cells,
+and bounded decoded text/state size. Sparse worksheets are traversed by stored
+cells rather than their entire rectangular used range. An oversized import is
+rejected with an explanation; it is never silently truncated and saved. Use Excel
+for workbooks exceeding the integrated editor's limits. These limits do not remove
+VBA support or alter the native transactional write-back engine.
+
 ## Install from a VSIX
 
 Download the package matching the computer running VS Code:

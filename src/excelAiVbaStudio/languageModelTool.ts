@@ -15,6 +15,7 @@ import {
 } from './types';
 import { ExcelAiVbaWorkbookService } from './workbookService';
 import { registerWorkbookObjectLanguageModelTool } from './workbookObjectTool';
+import { ToolMutationConsent } from './toolMutationConsent';
 
 const MAX_TOOL_CONTEXT_BYTES = 4 * 1024 * 1024;
 const MAX_VBA_SOURCE_CHARACTERS = 2_000_000;
@@ -886,18 +887,12 @@ export function registerExcelAiVbaLanguageModelTool(
 		}
 	};
 
+	const writeConsent = new ToolMutationConsent(service, 'module');
+	const designConsent = new ToolMutationConsent(service, 'vbaDesign');
 	const writeTool = {
 		async prepareInvocation(options: { input?: unknown }) {
 			const input = parseWriteInput(options?.input);
-			const requestedPath = input.workbookPath?.trim() || '';
-			const conversionNotice = requestedPath
-				.toLocaleLowerCase('en-US')
-				.endsWith('.xlsx')
-				? ' vers une nouvelle copie XLSM voisine'
-				: '';
-			return {
-				invocationMessage: `Réinjection VBA transactionnelle de ${input.componentFile}${conversionNotice}`
-			};
+			return await writeConsent.prepare(input, { componentFile: input.componentFile, source: input.source });
 		},
 
 		async invoke(
@@ -908,17 +903,14 @@ export function registerExcelAiVbaLanguageModelTool(
 				throw new vscode.CancellationError();
 			}
 			const input = parseWriteInput(options?.input);
-			const workbookUri = await service.resolveToolWorkbookUri(input);
-			if (!workbookUri) {
-				throw new Error(
-					'Aucun classeur Excel local unique ne peut recevoir le code VBA.'
-				);
-			}
+			const authorization = await writeConsent.authorize(input, { componentFile: input.componentFile, source: input.source }, cancellationToken);
+			const workbookUri = authorization.workbookUri;
 			const writeResult = await service.writeVbaFromTool(
 				workbookUri,
 				input.componentFile as string,
 				input.source as string,
-				cancellationToken
+				cancellationToken,
+				authorization
 			);
 			if (cancellationToken?.isCancellationRequested) {
 				throw new vscode.CancellationError();
@@ -952,14 +944,7 @@ export function registerExcelAiVbaLanguageModelTool(
 	const designTool = {
 		async prepareInvocation(options: { input?: unknown }) {
 			const input = parseDesignInput(options?.input);
-			const requestedPath = input.workbookPath?.trim();
-			return {
-				invocationMessage: requestedPath
-					? `Création transactionnelle de composants visuels VBA dans ${path.basename(
-							requestedPath
-					  )}`
-					: 'Création transactionnelle de composants visuels dans le classeur XLSM actif'
-			};
+			return await designConsent.prepare(input, { operations: input.operations });
 		},
 
 		async invoke(
@@ -970,16 +955,13 @@ export function registerExcelAiVbaLanguageModelTool(
 				throw new vscode.CancellationError();
 			}
 			const input = parseDesignInput(options?.input);
-			const workbookUri = await service.resolveToolWorkbookUri(input);
-			if (!workbookUri) {
-				throw new Error(
-					'Aucun classeur XLSM local unique ne peut recevoir les composants visuels VBA.'
-				);
-			}
+			const authorization = await designConsent.authorize(input, { operations: input.operations }, cancellationToken);
+			const workbookUri = authorization.workbookUri;
 			const designResult = await service.designVbaFromTool(
 				workbookUri,
 				input.operations,
-				cancellationToken
+				cancellationToken,
+				authorization
 			);
 			if (cancellationToken?.isCancellationRequested) {
 				throw new vscode.CancellationError();

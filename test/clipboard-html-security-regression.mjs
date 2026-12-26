@@ -85,9 +85,34 @@ try {
   globalThis.window = { getComputedStyle: () => computedStyle };
   const {
     HtmlClipboardLimitError,
+    formatHtmlClipboard,
     isHtmlClipboardDestinationInBounds,
     parseHtmlClipboardTable,
   } = await import(`${pathToFileURL(outputPath).href}?cache=${Date.now()}`);
+
+  const range = { sri: 0, sci: 0, eri: 0, eci: 0 };
+  const formatSingleCell = (style, text = 'ordinary\nsecond line & <value>') => formatHtmlClipboard({
+    defaultStyle: () => ({ font: { name: 'Arial', size: 11 } }),
+    merges: { getFirstIncludes: () => null },
+    getCellStyleOrDefault: () => style,
+    getCellTextOrDefault: () => text,
+  }, range);
+  const ordinaryHtml = formatSingleCell({ font: { name: 'Times New Roman', size: 12 }, textwrap: true });
+  assert.match(ordinaryHtml, /font-size:12pt/);
+  assert.match(ordinaryHtml, /white-space:pre-wrap/);
+  assert.match(ordinaryHtml, /ordinary\nsecond line &amp; &lt;value&gt;/);
+  for (const fontName of [
+    'Arial"></td><td>INJECTED',
+    "Arial';position:fixed;inset:0;/*",
+    'A\\\";background-image:url(https://invalid.test/);/*',
+    'A\nB\rC\fD',
+  ]) {
+    const html = formatSingleCell({ font: { name: fontName } });
+    assert.equal((html.match(/<td(?:\s|>)/g) || []).length, 1, 'a font name cannot add clipboard cells');
+    assert.equal((html.match(/<\/td>/g) || []).length, 1);
+    assert.doesNotMatch(html, /style="[^\"]*"[\s\S]*<td/);
+    assert.match(html, /font-family:&quot;/, 'font names must be CSS strings in an encoded HTML attribute');
+  }
 
   const limits = {
     maxRows: 10,
@@ -107,6 +132,19 @@ try {
   assert.equal(rectangular.height, 2);
   assert.equal(rectangular.width, 2);
   assert.deepEqual(rectangular.merges, []);
+
+  for (const [fontFamily, expected] of [
+    ['"Family, Name", sans-serif', 'Family, Name'],
+    ['"A\\\"B"', 'A"B'],
+    ['"A\\\\B"', 'A\\B'],
+    ['"A\\a B"', 'A\nB'],
+    ['Times New Roman, serif', 'Times New Roman'],
+  ]) {
+    globalThis.window = { getComputedStyle: () => ({ ...computedStyle, fontFamily }) };
+    const parsed = parseHtmlClipboardTable(table([[cell('font')]]), limits);
+    assert.equal(parsed.rows[0][0].style.font.name, expected);
+  }
+  globalThis.window = { getComputedStyle: () => computedStyle };
 
   const merged = parseHtmlClipboardTable(table([
     [cell('merged', { rowspan: 2, colspan: 3 }), cell('right')],

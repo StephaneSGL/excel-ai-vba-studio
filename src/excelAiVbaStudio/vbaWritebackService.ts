@@ -259,7 +259,8 @@ export class VbaWritebackService implements vscode.Disposable {
 	async applySource(
 		context: ExportContext,
 		file: string,
-		source: string
+		source: string,
+		expectedWorkbookSha256?: string
 	): Promise<VbaWritebackResult> {
 		if (this.disposed) {
 			throw new Error('Le service de réinjection VBA est arrêté.');
@@ -294,6 +295,9 @@ export class VbaWritebackService implements vscode.Disposable {
 			const latestBaseline = this.baselines.get(key);
 			if (!latestBaseline) {
 				throw new Error('Le contexte VBA doit être rechargé.');
+			}
+			if (expectedWorkbookSha256 && latestBaseline.workbookSha256 !== expectedWorkbookSha256) {
+				throw new Error('Le contexte VBA ne correspond plus au classeur confirmé. Relancez la demande.');
 			}
 			const component = latestBaseline.components.get(
 				file.toLocaleLowerCase('en-US')

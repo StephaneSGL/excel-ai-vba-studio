@@ -17,8 +17,12 @@ const requiredPatterns = [
   [readerSource, /import\(['"]@cweijan\/exceljs['"]\)/, 'ExcelJS must be lazy-loaded'],
   [readerSource, /import\(['"]jszip['"]\)/, 'JSZip must be lazy-loaded'],
   [readerSource, /import\(['"]xlsx['"]\)/, 'SheetJS must be lazy-loaded'],
-  [readerSource, /import\(['"]udsv['"]\)/, 'uDSV must be lazy-loaded'],
+  [readerSource, /parseBoundedDelimited\(csvStr,/, 'Delimited imports must use the bounded incremental parser'],
 ];
+
+if (/\b(?:import\(['"]udsv['"]\)|from\s+['"]udsv['"])/.test(readerSource)) {
+  throw new Error('Delimited imports must not materialize an unbounded uDSV result');
+}
 
 for (const [source, pattern, message] of requiredPatterns) {
   if (!pattern.test(source)) {
