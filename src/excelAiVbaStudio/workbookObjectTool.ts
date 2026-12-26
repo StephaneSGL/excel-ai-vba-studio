@@ -698,7 +698,6 @@ export function registerWorkbookObjectLanguageModelTool(
 			return await consent.prepare(input, { operations: input.operations });
 		},
 		async invoke(options: { input?: unknown }, cancellationToken?: vscode.CancellationToken): Promise<unknown> {
-			if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
 			const input = parseWorkbookObjectToolInput(options?.input);
 			const authorization = await consent.authorize(input, { operations: input.operations }, cancellationToken);
 			const result = await service.designWorkbookObjectsFromTool(authorization.workbookUri, input.operations, cancellationToken, authorization);

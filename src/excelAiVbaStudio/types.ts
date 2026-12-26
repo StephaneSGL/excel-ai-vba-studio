@@ -203,6 +203,7 @@ export interface VbaDesignToolResult {
 	macrosExecuted: false;
 	accessVbomChanged: false;
 	designerVerified: true;
+	contextRefreshWarning?: string;
 }
 
 export type WorkbookObjectDesignOperation =
@@ -268,6 +269,7 @@ export interface VbaToolWriteResult {
 	modifiedModules: string[];
 	workbookSha256: string;
 	backupPath?: string;
+	contextRefreshWarning?: string;
 }
 
 export interface ProcessResult {

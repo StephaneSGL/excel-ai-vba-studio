@@ -152,7 +152,12 @@ async function writeExclusive(filePath: string, bytes: Uint8Array, mode: number)
 }
 
 /** Create without replacing a file selected accidentally in Save As. */
-export async function createPortableFile(filePath: string, bytes: Uint8Array): Promise<string> {
+export async function createPortableFile(
+    filePath: string,
+    bytes: Uint8Array,
+    assertCurrent?: () => void,
+): Promise<string> {
+    assertCurrent?.();
     validateBytes(bytes);
     const fullPath = resolve(filePath);
     const parent = await localParent(fullPath);
@@ -167,6 +172,7 @@ export async function createPortableFile(filePath: string, bytes: Uint8Array): P
         if (!sameLocalPath(await fs.realpath(parent), parent)) throw new Error('Save destination changed.');
         // link(2) installs the complete file atomically and fails if the target exists.
         // Unlike rename, this can never clobber a destination created during Save As.
+        assertCurrent?.();
         await fs.link(stagePath, destination);
         return hash(bytes);
     } catch (error) {
@@ -188,11 +194,12 @@ export function savePortableFile(
     filePath: string,
     bytes: Uint8Array,
     expectedSha256: string,
+    assertCurrent?: () => void,
 ): Promise<string> {
     const key = resolve(filePath);
     const previous = pendingSaves.get(key) ?? Promise.resolve('');
     const current = previous.catch(() => '').then(() =>
-        savePortableFileUnlocked(key, bytes, expectedSha256));
+        savePortableFileUnlocked(key, bytes, expectedSha256, assertCurrent));
     pendingSaves.set(key, current);
     void current.finally(() => {
         if (pendingSaves.get(key) === current) pendingSaves.delete(key);
@@ -204,7 +211,9 @@ async function savePortableFileUnlocked(
     filePath: string,
     bytes: Uint8Array,
     expectedSha256: string,
+    assertCurrent?: () => void,
 ): Promise<string> {
+    assertCurrent?.();
     if (process.platform !== 'linux') {
         throw new Error('Staged workbook replacement is qualified only on Linux.');
     }
@@ -256,6 +265,7 @@ async function savePortableFileUnlocked(
             || currentHash !== expectedSha256) {
             throw new Error('Spreadsheet changed during saving. Reload it before trying again.');
         }
+        assertCurrent?.();
         await fs.rename(stagePath, fullPath);
         committed = true;
         return hash(bytes);

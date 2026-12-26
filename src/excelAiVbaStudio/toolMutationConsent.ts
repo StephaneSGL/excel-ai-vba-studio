@@ -136,19 +136,28 @@ export class ToolMutationConsent {
 	}
 
 	async authorize(input: { workbookPath?: string }, payload: unknown, token?: vscode.CancellationToken): Promise<ToolMutationAuthorization> {
-		if (token?.isCancellationRequested) throw new vscode.CancellationError();
 		const key = digest({ input, payload });
 		const prepared = this.prepared.get(key);
 		this.prepared.delete(key); // Single use, including cancellation and failed validation.
+		if (token?.isCancellationRequested) throw new vscode.CancellationError();
 		if (!prepared || prepared.expires < Date.now()) throw new Error('Préparez à nouveau cette modification avant de la confirmer.');
 		const current = await this.snapshot(input, payload);
 		if (current.binding !== prepared.binding) throw new Error('La cible ou la demande a changé depuis la préparation. Relancez la demande.');
+		if (token?.isCancellationRequested) throw new vscode.CancellationError();
 		const choice = await vscode.window.showWarningMessage(
 			'Autoriser cette modification IA du classeur ?',
 			{ modal: true, detail: prepared.message }, 'Appliquer cette modification'
 		);
 		if (choice !== 'Appliquer cette modification' || token?.isCancellationRequested) throw new vscode.CancellationError();
-		await current.authorization.assertUnchanged();
-		return current.authorization;
+		const authorization: ToolMutationAuthorization = {
+			...current.authorization,
+			async assertUnchanged() {
+				if (token?.isCancellationRequested) throw new vscode.CancellationError();
+				await current.authorization.assertUnchanged();
+				if (token?.isCancellationRequested) throw new vscode.CancellationError();
+			}
+		};
+		await authorization.assertUnchanged();
+		return authorization;
 	}
 }

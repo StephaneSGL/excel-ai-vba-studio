@@ -79,9 +79,23 @@ try {
   assert.equal(await createPortableFile(file, original), digest(original));
   await assert.rejects(createPortableFile(file, edited), /already exists/);
   assert.deepEqual(await readFile(file), original);
+  let createChecks = 0;
+  const cancelledDestination = join(temp, 'cancelled-new.xlsx');
+  await assert.rejects(createPortableFile(cancelledDestination, edited, () => {
+    if (++createChecks === 2) throw new Error('Synthetic Save As cancelled before commit');
+  }), /cancelled before commit/);
+  assert.equal(createChecks, 2, 'creation checks authorization again immediately before installing the file');
+  await assert.rejects(stat(cancelledDestination), { code: 'ENOENT' });
   // Linux uses GNU cp for ACL/xattr preservation; Windows keeps its own writer.
   if (process.platform === 'linux') {
     await chmod(file, 0o640);
+    let saveChecks = 0;
+    await assert.rejects(savePortableFile(file, edited, digest(original), () => {
+      if (++saveChecks === 2) throw new Error('Synthetic save cancelled before commit');
+    }), /cancelled before commit/);
+    assert.equal(saveChecks, 2, 'staged replacement checks authorization at commit');
+    assert.deepEqual(await readFile(file), original);
+    assert.deepEqual(await readdir(join(temp, '.excel-ai-vba-backups')), [], 'cancelled save removes its unused recovery copy');
     assert.equal(await savePortableFile(file, edited, digest(original)), digest(edited));
     assert.deepEqual(await readFile(file), edited);
     assert.equal((await stat(file)).mode & 0o777, 0o640);

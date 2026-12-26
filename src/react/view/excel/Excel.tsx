@@ -15,6 +15,7 @@ import { detectCsvEncoding } from "./csvEncoding.ts";
 import Spreadsheet, { type SheetData } from './x-spreadsheet/index';
 import FindReplacePanel, { type FindReplacePanelHandle } from './FindReplacePanel';
 import { parseSpreadsheetLink } from './excel_hyperlink';
+import { assertSpreadsheetState } from './spreadsheet_limits';
 import { initExcelLocale, t } from './excel_i18n';
 import ExcelRibbon from './ExcelRibbon';
 import {
@@ -109,6 +110,7 @@ function isFindPanelTarget(target: EventTarget | null): boolean {
 }
 
 function cloneSheets(sheets: SheetData[]): SheetData[] {
+    assertSpreadsheetState(sheets);
     return JSON.parse(JSON.stringify(sheets)) as SheetData[];
 }
 
@@ -154,6 +156,7 @@ function ExcelViewer() {
     const initialFormattingRef = useRef('')
     const initialSheetsRef = useRef<SheetData[]>([])
     const editorBusyRef = useRef(false)
+    const activeSaveRequestRef = useRef<string | null>(null)
     const nativeSnapshotRef = useRef<{
         expectedWorkbookSha256: string;
         nativeLoadGeneration: string;
@@ -247,35 +250,36 @@ function ExcelViewer() {
         handler.emit('requestHostSaveAs');
     }, [message, notifyMacroWriteBlocked, notifyPackageSignatureWriteBlocked]);
 
-    const handleSave = useCallback(async () => {
+    const handleSave = useCallback(async (requestId: string) => {
         const spreadSheet = spreadSheetRef.current;
         if (!spreadSheet) {
-            handler.emit('saveRejected', {
+            handler.emit('saveRejected', { requestId,
                 message: 'Spreadsheet is not ready to save.',
             });
             return;
         }
         if (editorBusyRef.current) {
-            handler.emit('saveRejected', {
+            handler.emit('saveRejected', { requestId,
                 message: 'Spreadsheet is busy. Wait for the current operation to finish.',
             });
             return;
         }
+        activeSaveRequestRef.current = requestId;
         if (readOnlyReasonRef.current === 'macro-preservation') {
             notifyMacroWriteBlocked();
-            handler.emit('saveRejected', {
+            handler.emit('saveRejected', { requestId,
                 message: t('viewer.macroWriteBlocked'),
             });
             return;
         }
         if (isPackageSignatureReason(readOnlyReasonRef.current)) {
-            handler.emit('saveRejected', {
+            handler.emit('saveRejected', { requestId,
                 message: t('viewer.packageSignatureWriteBlocked'),
             });
             return;
         }
         if (readOnlyRef.current) {
-            handler.emit('saveRejected', {
+            handler.emit('saveRejected', { requestId,
                 message: 'Read-only spreadsheets must be saved to a new file.',
             });
             return;
@@ -305,7 +309,7 @@ function ExcelViewer() {
             (ext === 'xlsx' && (hasWorkbookObjectChanges || hasExistingNativeObjects))
         ) {
             if (!nativeExcelRef.current) {
-                handler.emit('saveRejected', { message: t('viewer.portableReadonlyBanner') });
+                handler.emit('saveRejected', { requestId, message: t('viewer.portableReadonlyBanner') });
                 return;
             }
             const snapshot = nativeSnapshotRef.current;
@@ -317,7 +321,7 @@ function ExcelViewer() {
                     className: 'excel-validation-error-message',
                 });
                 spreadSheet.setSaveEnabled(true);
-                handler.emit('saveRejected', { message: reloadMessage });
+                handler.emit('saveRejected', { requestId, message: reloadMessage });
                 return;
             }
             const plan = candidateNativePlan!;
@@ -332,18 +336,18 @@ function ExcelViewer() {
                     className: 'excel-validation-error-message',
                 });
                 spreadSheet.setSaveEnabled(true);
-                handler.emit('saveRejected', {
+                handler.emit('saveRejected', { requestId,
                     message: unsupportedMessage,
                 });
                 return;
             }
             if (plan.operations.length === 0) {
                 spreadSheet.setSaveEnabled(false);
-                handler.emit('clean');
+                handler.emit('clean', { requestId });
                 return;
             }
             setEditorBusyState(true);
-            handler.emit('saveNative', {
+            handler.emit('saveNative', { requestId,
                 operations: plan.operations,
                 ...snapshot,
             });
@@ -354,9 +358,10 @@ function ExcelViewer() {
         let export_xlsx: Awaited<ReturnType<typeof loadExcelWriter>>['export_xlsx'];
         try {
             ({ export_xlsx } = await loadExcelWriter());
+            if (activeSaveRequestRef.current !== requestId) return;
         } catch (error) {
-            setEditorBusyState(false);
-            handler.emit('saveRejected', {
+            if (activeSaveRequestRef.current === requestId) setEditorBusyState(false);
+            handler.emit('saveRejected', { requestId,
                 message:
                     error instanceof Error
                         ? error.message
@@ -378,17 +383,17 @@ function ExcelViewer() {
                 className: 'excel-validation-error-message',
             });
             setEditorBusyState(false);
-            handler.emit('saveRejected', { message: formatMessage });
+            handler.emit('saveRejected', { requestId, message: formatMessage });
             return;
         }
 
         try {
-            await export_xlsx(spreadSheet, extRef.current, csvEncoding, undefined, csvDelimiter);
-            spreadSheet.setSaveEnabled(false);
+            await export_xlsx(spreadSheet, extRef.current, csvEncoding, { requestId }, csvDelimiter);
+            if (activeSaveRequestRef.current === requestId) spreadSheet.setSaveEnabled(false);
         } catch (error) {
             console.error(`Failed to save Excel file: ${(error as Error).message}`);
-            setEditorBusyState(false);
-            handler.emit('saveRejected', {
+            if (activeSaveRequestRef.current === requestId) setEditorBusyState(false);
+            handler.emit('saveRejected', { requestId,
                 message:
                     error instanceof Error
                         ? error.message
@@ -602,6 +607,7 @@ function ExcelViewer() {
         };
 
         handler.on("open", (payload) => {
+            activeSaveRequestRef.current = null;
             const openGeneration = ++openGenerationRef.current;
             const previousOpen = openQueueRef.current;
             setEditorBusyState(true);
@@ -678,6 +684,8 @@ function ExcelViewer() {
             openQueueRef.current = openTask;
             return openTask;
         }).on("saveDone", (payload) => {
+            if (payload?.requestId !== activeSaveRequestRef.current) return;
+            activeSaveRequestRef.current = null;
             const spreadSheet = spreadSheetRef.current;
             if (
                 spreadSheet &&
@@ -696,6 +704,8 @@ function ExcelViewer() {
                 className: 'excel-save-success-message',
             });
         }).on("writeBlocked", (payload) => {
+            if (payload?.requestId && payload.requestId !== activeSaveRequestRef.current) return;
+            activeSaveRequestRef.current = null;
             setEditorBusyState(false);
             spreadSheetRef.current?.setSaveEnabled(true);
             message.warning({
@@ -703,12 +713,14 @@ function ExcelViewer() {
                 content: payload?.message || t('viewer.macroWriteBlocked'),
                 className: 'excel-validation-error-message',
             });
-        }).on("requestSave", async () => {
+        }).on("requestSave", async (payload) => {
+            if (typeof payload?.requestId !== 'string') return;
+            const requestId = payload.requestId;
             try {
-                await handleSave();
+                await handleSave(requestId);
             } catch (error) {
-                setEditorBusyState(false);
-                handler.emit('saveRejected', {
+                if (activeSaveRequestRef.current === requestId) setEditorBusyState(false);
+                handler.emit('saveRejected', { requestId,
                     message:
                         error instanceof Error
                             ? error.message
@@ -716,6 +728,8 @@ function ExcelViewer() {
                 });
             }
         }).on("requestSaveAs", async (payload) => {
+            if (typeof payload?.requestId !== 'string') return;
+            const requestId = payload.requestId;
             let lockedForSaveAs = false;
             try {
                 const spreadSheet = spreadSheetRef.current;
@@ -747,20 +761,23 @@ function ExcelViewer() {
                         'Spreadsheet is busy. Wait for the current operation to finish.'
                     );
                 }
+                activeSaveRequestRef.current = requestId;
                 setEditorBusyState(true);
                 lockedForSaveAs = true;
                 const { exportSaveAs } = await loadExcelWriter();
+                if (activeSaveRequestRef.current !== requestId) return;
                 await exportSaveAs(
                     spreadSheet,
                     ext,
                     csvEncodingRef.current,
-                    csvDelimiterRef.current
+                    csvDelimiterRef.current,
+                    requestId
                 );
             } catch (error) {
-                if (lockedForSaveAs) {
+                if (lockedForSaveAs && activeSaveRequestRef.current === requestId) {
                     setEditorBusyState(false);
                 }
-                handler.emit('saveRejected', {
+                handler.emit('saveRejected', { requestId,
                     message:
                         error instanceof Error
                             ? error.message

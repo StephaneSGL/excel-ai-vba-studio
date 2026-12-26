@@ -516,6 +516,11 @@ try {
      const key = (uri) => uri.toString();
      const missing = () => { const error = new Error('missing'); error.code = 'FileNotFound'; return error; };
      class TabInputCustom {}
+     class CancellationTokenSource {
+       token = { isCancellationRequested: false };
+       cancel() { this.token.isCancellationRequested = true; }
+       dispose() {}
+     }
      const Uri = {
        file: (fsPath) => ({ scheme: 'file', fsPath, toString: () => 'file:' + fsPath }),
        joinPath: (uri, ...parts) => ({
@@ -548,6 +553,7 @@ try {
      module.exports = {
        FilePermission: { Readonly: 1 },
        TabInputCustom,
+       CancellationTokenSource,
        Uri,
        ViewColumn: { Active: 1, Beside: 2 },
        commands: { executeCommand: async () => undefined },
@@ -566,9 +572,28 @@ try {
     return {
       callbacks,
       panel: { title: '', active: true, webview: {} },
-      emit: () => undefined,
+      events: [],
+      emit(name, payload) { this.events.push({ name, payload }); },
       on(name, callback) { callbacks.set(name, callback); return this; },
     };
+  };
+
+  const bindCommon = (uri, handler) => {
+    commonRuntime.handleCommonEvent(uri, handler, {
+      markChanged() {},
+      registerSession(session) { handler.session = session; return { dispose() {} }; },
+    });
+  };
+  const respond = async (handler, event, content) => {
+    const pending = event === 'saveAs' ? handler.session.saveAs(runtimeState.saveTarget) : handler.session.save();
+    const outcome = pending.catch(error => error);
+    const requestId = handler.events.at(-1).payload.requestId;
+    try {
+      await handler.callbacks.get(event)(event === 'save' ? { content, requestId } : { ...content, requestId });
+    } finally {
+      const result = await outcome;
+      if (result instanceof Error) throw result;
+    }
   };
 
   const raceSource = {
@@ -578,7 +603,7 @@ try {
   };
   runtimeState.files.set(raceSource.toString(), unsignedBytes);
   const raceHandler = makeHandler();
-  commonRuntime.handleCommonEvent(raceSource, raceHandler);
+  bindCommon(raceSource, raceHandler);
   await raceHandler.callbacks.get('init')();
   runtimeState.reads.clear();
   runtimeState.writes = 0;
@@ -587,7 +612,7 @@ try {
       ? alternativeSignedBytes
       : runtimeState.files.get(uri.toString());
   await assert.rejects(
-    raceHandler.callbacks.get('save')(Array.from(unsignedBytes)),
+    respond(raceHandler, 'save', Array.from(unsignedBytes)),
     /signature numérique de package Office/,
   );
   assert.equal(runtimeState.writes, 0, 'a signature appearing after load blocks the host write');
@@ -602,7 +627,7 @@ try {
   runtimeState.writes = 0;
   runtimeState.readHook = undefined;
   await assert.rejects(
-    raceHandler.callbacks.get('save')(Array.from(unsignedBytes)),
+    respond(raceHandler, 'save', Array.from(unsignedBytes)),
     /n’a pas pu être vérifié/,
   );
   assert.equal(runtimeState.writes, 0, 'an unverifiable virtual source fails closed');
@@ -615,7 +640,7 @@ try {
   runtimeState.files.set(raceSource.toString(), unsignedBytes);
   runtimeState.reads.clear();
   runtimeState.writes = 0;
-  await raceHandler.callbacks.get('save')(Array.from(unsignedBytes));
+  await respond(raceHandler, 'save', Array.from(unsignedBytes));
   assert.equal(runtimeState.writes, 1, 'a clean virtual source can be written');
   assert.equal(
     runtimeState.reads.get(raceSource.toString()),
@@ -640,11 +665,11 @@ try {
   runtimeState.readHook = undefined;
   runtimeState.saveTarget = saveAsTarget;
   const saveAsHandler = makeHandler();
-  commonRuntime.handleCommonEvent(saveAsSource, saveAsHandler);
+  bindCommon(saveAsSource, saveAsHandler);
   await saveAsHandler.callbacks.get('init')();
   runtimeState.reads.clear();
   await assert.rejects(
-    saveAsHandler.callbacks.get('saveAs')({
+    respond(saveAsHandler, 'saveAs', {
       content: Array.from(unsignedBytes),
       ext: 'xlsx',
     }),
@@ -666,7 +691,7 @@ try {
   runtimeState.reads.clear();
   runtimeState.writes = 0;
   runtimeState.saveTarget = saveAsSource;
-  await saveAsHandler.callbacks.get('saveAs')({
+  await respond(saveAsHandler, 'saveAs', {
     content: Array.from(unsignedBytes),
     ext: 'xlsx',
   });

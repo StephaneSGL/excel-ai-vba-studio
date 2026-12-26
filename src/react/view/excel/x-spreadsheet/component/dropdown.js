@@ -44,7 +44,8 @@ export default class Dropdown extends Element {
   }
 
   setTitle(title) {
-    this.title.html(title);
+    // Imported workbook font names are text, including names containing markup.
+    this.title.el.textContent = title;
     this.hide();
   }
 

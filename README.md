@@ -86,7 +86,14 @@ invocation also requires a modal approval, even when the chat host automatically
 approves tools. Save pending edits first. Changing the target, request or workbook
 contents invalidates the prepared operation and requires a new confirmation.
 Manual VBA editing and XLSM creation remain available through their existing
-transactional paths.
+transactional paths. Cancellation is checked again after asynchronous preparation
+and before native dispatch, including queued writes. Once dispatched, an atomic
+transaction finishes and reports its actual result. A failed post-save context
+refresh is reported as a warning with the verified committed result.
+
+The editor binds save responses to a host-issued request, destination and loaded
+state. Late responses after Revert, reload or disposal cannot start a new write.
+The VBA Studio similarly binds dialogs and source saves to their original project.
 
 The integrated grid enforces resource limits when importing or restoring workbook
 state: 128 sheets, 100,000 rows per sheet, 16,384 columns, 250,000 imported cells or
@@ -95,7 +102,22 @@ and bounded decoded text/state size. Sparse worksheets are traversed by stored
 cells rather than their entire rectangular used range. An oversized import is
 rejected with an explanation; it is never silently truncated and saved. Use Excel
 for workbooks exceeding the integrated editor's limits. These limits do not remove
-VBA support or alter the native transactional write-back engine.
+VBA support or alter the native transactional write-back engine. Named ranges,
+data-validation ranges and table expansion share a 250,000-cell metadata budget;
+sparse-array serialization, repeated styles and embedded-image expansion are also
+bounded. CSV/TSV/XLS/ODS export checks the rectangle a serializer would traverse.
+XLS export refuses cells beyond its representable range instead of truncating them.
+ODS repetition, numeric formats and format references are checked before SheetJS
+allocation, while ordinary trailing empty rows remain supported. Legacy XLS
+containers are checked for cyclic/shared allocation chains and directory trees
+before parsing (128 MiB input, 16,384 directory entries, bounded depth).
+Actual XLS/BIFF and zipped ODS remain supported. HTML, XML/FODS and delimited text
+renamed to `.xls`/`.ods` are refused; use their proper formats instead. A renamed
+OOXML file still goes through the bounded OOXML reader.
+
+See [Windows security qualification](docs/SECURITY-WINDOWS-VALIDATION.md) for the
+synthetic native Excel checks. Passing Linux tests does not qualify Excel COM,
+UserForm/ActiveX execution paths or native signature preservation.
 
 ## Install from a VSIX
 

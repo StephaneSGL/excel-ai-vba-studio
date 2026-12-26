@@ -18,7 +18,7 @@ if (process.platform !== 'win32') {
 
 const root = resolve(import.meta.dirname, '..');
 const exporter = resolve(root, 'scripts/office-ai-export.ps1');
-const workbook = resolve(root, 'test/fixtures/DemoExcelUserForm.xlsm');
+const workbook = resolve(process.env.EXCEL_VBA_SYNTHETIC_FIXTURE || resolve(root, 'test/fixtures/DemoExcelUserForm.xlsm'));
 const temporaryDirectory = mkdtempSync(
   join(tmpdir(), 'excel-ai-vba-inventory-'),
 );

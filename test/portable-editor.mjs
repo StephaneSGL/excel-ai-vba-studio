@@ -10,12 +10,17 @@ import JSZip from 'jszip';
 const root = resolve(import.meta.dirname, '..');
 const require = createRequire(import.meta.url);
 const temporary = await mkdtemp(join(tmpdir(), 'portable-editor-'));
-const state = { destination: undefined, commands: [], errors: [] };
+const state = { destination: undefined, commands: [], errors: [], editorMessages: [] };
 const uri = path => ({ scheme: 'file', fsPath: path, path, toString: () => `file://${path}` });
 globalThis.__portableTest = { state, uri, readFile, writeFile, stat };
 
 const vscodeStub = `
 const test = globalThis.__portableTest;
+export class CancellationTokenSource {
+  token = { isCancellationRequested: false };
+  cancel() { this.token.isCancellationRequested = true; }
+  dispose() {}
+}
 export const Uri = { file: test.uri, joinPath: () => { throw new Error('Unexpected virtual path'); } };
 export const FilePermission = { Readonly: 1 };
 export const workspace = { fs: {
@@ -43,7 +48,7 @@ async function bundle(relative, contents) {
       api.onResolve({ filter: /^vscode$/ }, () => ({ path: 'vscode', namespace: 'test' }));
       api.onResolve({ filter: /util\/vscode$/ }, () => ({ path: 'webview', namespace: 'test' }));
       api.onLoad({ filter: /.*/, namespace: 'test' }, args => ({
-        contents: args.path === 'vscode' ? vscodeStub : 'export const handler = { emit() {} };',
+        contents: args.path === 'vscode' ? vscodeStub : 'export const handler = { emit(type, content) { globalThis.__portableTest.state.editorMessages.push({ type, content }); } };',
       }));
     } }],
   });
@@ -106,6 +111,19 @@ try {
   assert.equal(reloaded.worksheets[0].getCell('B2').value, 'edited');
   assert.equal(reloaded.worksheets[0].getCell('B2').font.bold, true);
 
+  for (const extension of ['xlsx', 'xlsm', 'xls', 'ods', 'csv', 'tsv']) {
+    const spreadsheet = { getData: () => loaded.sheets };
+    const requestId = `synthetic-save-${extension}`;
+    await writer.export_xlsx(spreadsheet, extension, 'utf8', { requestId });
+    assert.equal(state.editorMessages.at(-1).type, 'save');
+    assert.equal(state.editorMessages.at(-1).content.requestId, requestId);
+    assert.ok(Array.isArray(state.editorMessages.at(-1).content.content));
+    await writer.exportSaveAs(spreadsheet, extension, 'utf8', ',', requestId);
+    assert.equal(state.editorMessages.at(-1).type, 'saveAs');
+    assert.equal(state.editorMessages.at(-1).content.requestId, requestId);
+    assert.equal(state.editorMessages.at(-1).content.ext, extension);
+  }
+
   const richBook = new ExcelJS.Workbook();
   richBook.addWorksheet('Rich').getCell('A1').value = {
     richText: [{ font: { bold: true }, text: '=1+1' }],
@@ -145,38 +163,77 @@ try {
       const file = join(temporary, filename);
       await writeFile(file, bytes);
       const handler = createHandler();
-      handleCommonEvent(uri(file), handler);
+      let session;
+      handleCommonEvent(uri(file), handler, {
+        markChanged() {},
+        registerSession(value) { session = value; return { dispose() {} }; },
+      });
       await handler.call('init');
-      return { handler, file, payload: handler.events.find(event => event.name === 'open').payload };
+      return { handler, session, file, payload: handler.events.find(event => event.name === 'open').payload };
     };
+    const stale = await open('cancelled-save.xlsx', simple);
+    const pendingStale = stale.session.save().catch(error => error);
+    const staleRequestId = stale.handler.events.at(-1).payload.requestId;
+    await stale.session.revert();
+    assert.match((await pendingStale).message, /cancelled by revert/);
+    await stale.handler.call('save', { requestId: staleRequestId, content: Array.from(roundtrip) });
+    assert.ok((await readFile(stale.file)).equals(Buffer.from(simple)), 'serialization finishing after revert must not write discarded edits');
+
+    const respond = async (opened, event, content) => {
+      const request = (event === 'saveAs' ? opened.session.saveAs(state.destination) : opened.session.save());
+      const outcome = request.catch(error => error);
+      const requestId = opened.handler.events.at(-1).payload.requestId;
+      try {
+        await opened.handler.call(event, event === 'save' ? { content, requestId } : { ...content, requestId });
+      } finally {
+        const result = await outcome;
+        if (result instanceof Error) throw result;
+      }
+    };
+
     const valid = await open('editable.xlsx', simple);
+    const current = stale.session.save();
+    let settled = false;
+    current.then(() => { settled = true; }, () => { settled = true; });
+    const currentId = stale.handler.events.at(-1).payload.requestId;
+    await stale.handler.call('clean', { requestId: staleRequestId });
+    await stale.handler.call('saveRejected', { requestId: staleRequestId, message: 'stale error' });
+    await stale.handler.call('saveAs', { requestId: currentId, content: Array.from(roundtrip), ext: 'xlsx' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(settled, false, 'stale and wrong-operation responses cannot settle the current save');
+    await stale.handler.call('save', { requestId: currentId, content: Array.from(roundtrip) });
+    await current;
+    assert.ok((await readFile(stale.file)).equals(Buffer.from(roundtrip)), 'current save still writes successfully');
+    await stale.handler.call('save', { requestId: currentId, content: Array.from(blank) });
+    assert.ok((await readFile(stale.file)).equals(Buffer.from(roundtrip)), 'duplicate completed response cannot overwrite');
+
     assert.equal(valid.payload.nativeExcel, false);
     assert.equal(valid.payload.readOnly, false);
-    await valid.handler.call('save', Array.from(roundtrip));
+    await respond(valid, 'save', Array.from(roundtrip));
     assert.deepEqual(await readFile(valid.file), Buffer.from(roundtrip));
     state.destination = uri(join(temporary, 'copy.xlsx'));
-    await valid.handler.call('saveAs', { content: Array.from(roundtrip), ext: 'xlsx' });
+    await respond(valid, 'saveAs', { content: Array.from(roundtrip), ext: 'xlsx' });
     assert.deepEqual(await readFile(state.destination.fsPath), Buffer.from(roundtrip));
-    await assert.rejects(valid.handler.call('saveAs', { content: Array.from(roundtrip), ext: 'xlsx' }), /exist|new name|choose/i);
+    await assert.rejects(respond(valid, 'saveAs', { content: Array.from(roundtrip), ext: 'xlsx' }), /exist|new name|choose/i);
     await writeFile(valid.file, blank);
-    await assert.rejects(valid.handler.call('save', Array.from(roundtrip)), /changed on disk/);
+    await assert.rejects(respond(valid, 'save', Array.from(roundtrip)), /changed on disk/);
     assert.deepEqual(await readFile(valid.file), Buffer.from(blank));
 
     for (const [filename, bytes] of [['opaque.xlsx', opaque], ['rich.xlsx', richBytes], ['printed.xlsx', printedBytes], ['macros.xlsm', simple], ['legacy.xls', Buffer.from('synthetic legacy')]]) {
       const restricted = await open(filename, bytes);
       assert.equal(restricted.payload.readOnly, true, filename);
       assert.equal(restricted.payload.readOnlyReason, 'portable-preservation', filename);
-      await assert.rejects(restricted.handler.call('save', Array.from(blank)), /portable/i);
+      await assert.rejects(respond(restricted, 'save', Array.from(blank)), /portable/i);
       state.destination = uri(join(temporary, `${filename}-forged.xlsx`));
-      await assert.rejects(restricted.handler.call('saveAs', { content: Array.from(blank), ext: 'xlsx' }), /portable/i);
-      await restricted.handler.call('saveNative', { operations: [], expectedWorkbookSha256: '0'.repeat(64) });
+      await assert.rejects(respond(restricted, 'saveAs', { content: Array.from(blank), ext: 'xlsx' }), /portable/i);
+      await assert.rejects(respond(restricted, 'saveNative', { operations: [], expectedWorkbookSha256: '0'.repeat(64) }), /Windows x64/);
       assert.ok(restricted.handler.events.some(event => event.name === 'writeBlocked' && /Windows x64/.test(event.payload.message)));
       assert.deepEqual(await readFile(restricted.file), Buffer.from(bytes));
     }
     const forged = await open('forged.xlsx', simple);
-    await assert.rejects(forged.handler.call('save', Array.from(opaque)), /portable/i);
+    await assert.rejects(respond(forged, 'save', Array.from(opaque)), /portable/i);
     state.destination = uri(join(temporary, 'forged-output.xlsx'));
-    await assert.rejects(forged.handler.call('saveAs', { content: Array.from(opaque), ext: 'xlsx' }), /portable/i);
+    await assert.rejects(respond(forged, 'saveAs', { content: Array.from(opaque), ext: 'xlsx' }), /portable/i);
     assert.throws(() => forged.handler.call('openExcel'), /Windows x64/);
     assert.equal(state.commands.some(([name]) => name === 'excelAiVbaStudio.openWorkbookInExcel'), false);
   }

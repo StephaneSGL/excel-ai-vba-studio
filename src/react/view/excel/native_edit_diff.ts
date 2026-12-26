@@ -560,6 +560,8 @@ export function buildNativeExcelEditPlan(
     beforeSheets: SheetData[],
     afterSheets: SheetData[]
 ): NativeExcelEditPlan {
+    assertSpreadsheetState(beforeSheets);
+    assertSpreadsheetState(afterSheets);
     const unsupportedChanges = new Set<string>();
     const beforeNames = beforeSheets.map(sheet => sheet.name ?? '');
     const afterNames = afterSheets.map(sheet => sheet.name ?? '');

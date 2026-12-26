@@ -10,6 +10,7 @@ import {
 	type OfficeEditorSession,
 } from './compress/commonHandler';
 import { readUriBytes, readUriBytesWithLimit } from './handlers/officeContent';
+import { assertSpreadsheetState } from '../react/view/excel/spreadsheet_limits';
 
 const SUPPORTED_SPREADSHEET_SUFFIXES = new Set([
 	'.xlsx',
@@ -123,6 +124,7 @@ implements vscode.CustomEditorProvider<OfficeCustomDocument> {
 			) {
 				throw new Error('Spreadsheet recovery backup is invalid.');
 			}
+			assertSpreadsheetState(parsed.sheets);
 			const currentBytes = await readUriBytes(uri);
 			if (token.isCancellationRequested) {
 				throw new vscode.CancellationError();
@@ -187,7 +189,7 @@ implements vscode.CustomEditorProvider<OfficeCustomDocument> {
 		if (cancellation.isCancellationRequested) {
 			throw new vscode.CancellationError();
 		}
-		await document.getSession().save();
+		await document.getSession().save(cancellation);
 		document.restoredSheets = undefined;
 		document.restoredSourceSha256 = undefined;
 	}
@@ -207,7 +209,7 @@ implements vscode.CustomEditorProvider<OfficeCustomDocument> {
 				'Use native Excel so VBA and opaque workbook data remain intact.'
 			);
 		}
-		await document.getSession().saveAs(destination);
+		await document.getSession().saveAs(destination, cancellation);
 		document.restoredSheets = undefined;
 		document.restoredSourceSha256 = undefined;
 	}
@@ -241,6 +243,7 @@ implements vscode.CustomEditorProvider<OfficeCustomDocument> {
 		) {
 			throw new Error('Spreadsheet editor returned an invalid backup state.');
 		}
+		assertSpreadsheetState(backup.sheets);
 		const envelope: SpreadsheetBackupEnvelope = {
 			version: 1,
 			documentUri: document.uri.toString(),

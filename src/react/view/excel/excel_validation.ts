@@ -16,6 +16,7 @@ type ValidationBounds = {
     eri: number;
     eci: number;
     count: number;
+    refs: string[];
 };
 
 /** ExcelJS expands range sqref (e.g. E2:E1048576) into per-cell model keys; collapse back to ranges. */
@@ -31,7 +32,7 @@ function collapseExcelJsValidations(
         const bounds = groups.get(dv);
         if (!bounds) {
             groups.set(dv, {
-                sri: ri, sci: ci, eri: ri, eci: ci, count: 1,
+                sri: ri, sci: ci, eri: ri, eci: ci, count: 1, refs: [ref],
             });
             continue;
         }
@@ -40,6 +41,7 @@ function collapseExcelJsValidations(
         if (ri > bounds.eri) bounds.eri = ri;
         if (ci > bounds.eci) bounds.eci = ci;
         bounds.count += 1;
+        bounds.refs.push(ref);
     }
 
     const items: SpreadsheetValidationItem[] = [];
@@ -54,10 +56,9 @@ function collapseExcelJsValidations(
             if (converted) items.push(converted);
             continue;
         }
-        // Multi-area / sparse: keep per-cell (small in practice)
-        for (const ref in model) {
-            if (!Object.prototype.hasOwnProperty.call(model, ref)) continue;
-            if (model[ref] !== dv) continue;
+        // Multi-area / sparse: visit only this group's cells. Rescanning the
+        // complete model for every group made many sparse groups quadratic.
+        for (const ref of bounds.refs) {
             const converted = excelValidationToSpreadsheet(ref, dv);
             if (converted) items.push(converted);
         }

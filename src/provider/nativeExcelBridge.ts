@@ -1274,8 +1274,10 @@ export function validateNativeEdits(
 export async function applyNativeExcelEdits(
     workbookPath: string,
     operations: NativeExcelEditOperation[],
-    expectedWorkbookSha256: string
+    expectedWorkbookSha256: string,
+    cancellationToken?: vscode.CancellationToken
 ): Promise<NativeExcelEditResult> {
+    if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
     const canonicalWorkbookPath = await fs.realpath(workbookPath);
     await assertNoReparsePointChain(canonicalWorkbookPath);
     await assertSafeZoneIdentifierForNativeAutomation(canonicalWorkbookPath);
@@ -1308,12 +1310,15 @@ export async function applyNativeExcelEdits(
         'scripts',
         'office-ai-apply-edits.ps1'
     );
+    if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
     await fs.writeFile(payloadPath, serialized, {
         encoding: 'utf8',
         flag: 'wx',
     });
 
     try {
+        if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
+        // From this point, let the atomic native transaction finish and report it.
         const output = await new Promise<string>((resolvePromise, reject) => {
             let timedOut = false;
             let timeout: NodeJS.Timeout | undefined;

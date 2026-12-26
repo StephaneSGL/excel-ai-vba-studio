@@ -127,7 +127,7 @@ assert.match(excelView, /loadedWorkbookSha256Ref/);
 assert.match(excelView, /sourceSha256/);
 assert.match(excelView, /payload\.backupSourceSha256 !== workbookSha256/);
 assert.match(excelView, /openGenerationRef/);
-assert.match(excelView, /handler\.emit\('clean'\)/);
+assert.match(excelView, /handler\.emit\('clean',\s*\{\s*requestId\s*\}\)/);
 assert.match(excelView, /setEditorBusyState\(true\)/);
 assert.match(excelView, /readOnly=\{readOnly \|\| editorBusy\}/);
 assert.match(excelView, /setEditorBusyState\(false\)/);

@@ -7,12 +7,15 @@ import {
 } from '../../../common/excelWorkbookObjects';
 import { decodeCsvBuffer } from './csvEncoding';
 import { parseBoundedDelimited } from './bounded_delimited';
+import { OdsSemanticBudget } from './ods_limits';
+import { assertCfbBounds } from './cfb_limits';
 import {
     SPREADSHEET_LIMITS,
     SpreadsheetBudget,
     assertSpreadsheetDimensions,
     assertSpreadsheetState,
     inspectWorksheetSemantics,
+    inspectWorkbookSemantics,
     spreadsheetAddress,
     spreadsheetLimit,
     spreadsheetRange,
@@ -402,6 +405,8 @@ const prepareExcelJsWorkbook = async (buffer: ArrayBuffer) => {
             : { xml: prefixed.xml, changed: false };
         if (/^xl\/worksheets\/[^/]+\.xml$/i.test(name)) {
             inspectWorksheetSemantics(normalized.xml, semanticBudget);
+        } else if (name.toLowerCase() === 'xl/workbook.xml') {
+            inspectWorkbookSemantics(normalized.xml, semanticBudget);
         } else if (name.toLowerCase() === 'xl/sharedstrings.xml') {
             semanticBudget.text(normalized.xml);
         }
@@ -482,6 +487,7 @@ const convertExcelJsWorksheet = (
             const text = formatCellText(cell);
             budget.cell(text);
             const cellStyle = excelJsCellToStyle(cell, resolveColor);
+            budget.metadata(cellStyle);
             const editable = readCellEditableFromExcel(cell, sheetProtected);
             const hl = readCellHyperlink(cell, ri, ci);
             const comment = noteToComment(cell.note);
@@ -525,8 +531,8 @@ const convertExcelJsWorksheet = (
     const sheetExtras = readSheetExtras(worksheet);
     const hyperlinks = mergeHyperlinkMaps(...hyperlinkParts);
     const validations = readWorksheetValidations(worksheet);
-    const images = readWorksheetImages(worksheet, workbook);
-    const backgroundImage = readWorksheetBackgroundImage(worksheet, workbook);
+    const images = readWorksheetImages(worksheet, workbook, budget);
+    const backgroundImage = readWorksheetBackgroundImage(worksheet, workbook, budget);
     const conditionalFormattings = readConditionalFormattings(worksheet, resolveColor);
     const pageSetup = cloneJson(worksheet.pageSetup ?? {});
 
@@ -737,7 +743,35 @@ const convertSheetJsWorkbook = (workbook: XLSX.WorkBook, utils: SheetJsUtils): E
     return { sheets, maxLength, maxCols };
 };
 
-const loadWithSheetJs = async (buffer: ArrayBuffer): Promise<ExcelData> => {
+const loadWithSheetJs = async (buffer: ArrayBuffer, ext: string): Promise<ExcelData> => {
+    const bytes = new Uint8Array(buffer);
+    const zipInput = bytes[0] === 0x50 && bytes[1] === 0x4b;
+    if (zipInput) {
+        const metadata = inspectOoxmlZipCentralDirectory(buffer);
+        await validateOoxmlZipInflationBounds(buffer, metadata);
+        // SheetJS silently strips this prefix when finding package entries.
+        // Refuse aliases before it can select a different part than preflight.
+        if ([...metadata.entries.keys()].some(name => /^root entry\//i.test(name))) spreadsheetLimit('ambiguous legacy ZIP part');
+        const ods = metadata.entries.has('content.xml');
+        const ooxml = metadata.entries.has('xl/workbook.xml');
+        if (ods && ooxml) spreadsheetLimit('ambiguous spreadsheet container');
+        if (ooxml) return loadWithExcelJs(buffer);
+        if (!ods || (!metadata.entries.has('meta-inf/manifest.xml') && !metadata.entries.has('objectdata.xml'))) {
+            spreadsheetLimit('unsupported legacy ZIP container');
+        }
+        const { default: JSZip } = await import('jszip');
+        const zip = await JSZip.loadAsync(buffer);
+        const budget = new OdsSemanticBudget();
+        for (const part of ['styles.xml', 'content.xml']) {
+            const entry = metadata.entries.get(part);
+            if (entry) budget.inspect(await zip.file(entry.name)!.async('string'));
+        }
+    } else {
+        const ole = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1].every((value, index) => bytes[index] === value);
+        const biff = bytes.length >= 8 && bytes[0] === 0x09 && [0x00, 0x02, 0x04, 0x08].includes(bytes[1]);
+        if (!isXlsExt(ext) || (!ole && !biff)) spreadsheetLimit('unsupported legacy workbook format');
+        if (ole) assertCfbBounds(buffer);
+    }
     const XLSXRuntime = await import('xlsx');
     const workbook = XLSXRuntime.read(buffer, { type: 'array', cellDates: true });
     return convertSheetJsWorkbook(workbook, XLSXRuntime.utils);
@@ -784,7 +818,7 @@ export async function loadSheets(buffer: ArrayBuffer, ext: string): Promise<Exce
         return loadCsv(buffer);
     }
     if (isXlsExt(ext) || isOdsExt(ext)) {
-        return loadWithSheetJs(buffer);
+        return loadWithSheetJs(buffer, ext);
     }
     return loadWithExcelJs(buffer);
 }
