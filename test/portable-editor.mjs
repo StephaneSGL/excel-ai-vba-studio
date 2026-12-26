@@ -147,7 +147,30 @@ try {
     return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
   };
   const opaque = await mutate('xl/charts/chart1.xml', '<chart/>');
+  const withView = async view => {
+    const book = new ExcelJS.Workbook();
+    const worksheet = book.addWorksheet('View');
+    worksheet.getCell('A1').value = 'visible';
+    worksheet.views = [view];
+    return book.xlsx.writeBuffer();
+  };
+  const noGrid = await withView({ state: 'normal', showGridLines: false });
+  assert.match(await issue(noGrid), /showGridLines/, 'the writer would restore hidden gridlines');
+  assert.equal(await issue(await withView({ state: 'normal' })), undefined);
+  const frozen = await withView({ state: 'frozen', xSplit: 1, ySplit: 2, topLeftCell: 'B3' });
+  assert.equal(await issue(frozen), undefined, 'simple frozen panes remain editable');
+  const frozenLoaded = await reader.readExcel(Uint8Array.from(frozen).buffer);
+  const frozenRoundtrip = await writer.buildExcelWorkbookBuffer(frozenLoaded.sheets);
+  assert.equal(await issue(frozenRoundtrip), undefined);
+  assert.equal((await reader.readExcel(Uint8Array.from(frozenRoundtrip).buffer)).sheets[0].freeze, 'B3');
   for (const [label, bytes] of [
+    ['zoom', await withView({ state: 'normal', zoomScale: 80 })],
+    ['right-to-left', await withView({ state: 'normal', rightToLeft: true })],
+    ['split panes', await withView({ state: 'split', xSplit: 10, ySplit: 20 })],
+    ['nonstandard row height', await mutate('xl/worksheets/sheet1.xml', xml => xml.replace('defaultRowHeight="15"', 'defaultRowHeight="25"'))],
+    ['hidden default rows', await mutate('xl/worksheets/sheet1.xml', xml => xml.replace('<sheetFormatPr ', '<sheetFormatPr zeroHeight="1" '))],
+    ['unknown worksheet feature', await mutate('xl/worksheets/sheet1.xml', xml => xml.replace('</worksheet>', '<futureFeature/></worksheet>'))],
+    ['unknown view property', await mutate('xl/worksheets/sheet1.xml', xml => xml.replace('<sheetData>', '<sheetViews><sheetView workbookViewId="0" futureOption="1"/></sheetViews><sheetData>'))],
     ['chart', opaque],
     ['custom XML', await mutate('customXml/item1.xml', '<data/>')],
     ['orphaned VBA', await mutate('xl/vbaProject.bin', 'opaque')],
@@ -219,7 +242,7 @@ try {
     await assert.rejects(respond(valid, 'save', Array.from(roundtrip)), /changed on disk/);
     assert.deepEqual(await readFile(valid.file), Buffer.from(blank));
 
-    for (const [filename, bytes] of [['opaque.xlsx', opaque], ['rich.xlsx', richBytes], ['printed.xlsx', printedBytes], ['macros.xlsm', simple], ['legacy.xls', Buffer.from('synthetic legacy')]]) {
+    for (const [filename, bytes] of [['gridlines.xlsx', noGrid], ['opaque.xlsx', opaque], ['rich.xlsx', richBytes], ['printed.xlsx', printedBytes], ['macros.xlsm', simple], ['legacy.xls', Buffer.from('synthetic legacy')]]) {
       const restricted = await open(filename, bytes);
       assert.equal(restricted.payload.readOnly, true, filename);
       assert.equal(restricted.payload.readOnlyReason, 'portable-preservation', filename);

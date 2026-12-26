@@ -66,16 +66,12 @@ const computedStyle = Object.freeze({
 const previousWindow = globalThis.window;
 try {
   await build({
-    entryPoints: [join(
-      root,
-      'src',
-      'react',
-      'view',
-      'excel',
-      'x-spreadsheet',
-      'core',
-      'clipboard_html.js',
-    )],
+    stdin: {
+      resolveDir: join(root, 'src/react/view/excel/x-spreadsheet/core'),
+      contents: `export * from './clipboard_html';
+        export * from './clipboard_text';
+        export { default as DataProxy } from './data_proxy';`,
+    },
     outfile: outputPath,
     bundle: true,
     format: 'esm',
@@ -88,6 +84,9 @@ try {
     formatHtmlClipboard,
     isHtmlClipboardDestinationInBounds,
     parseHtmlClipboardTable,
+    parseTsvRows,
+    formatTsvRows,
+    DataProxy,
   } = await import(`${pathToFileURL(outputPath).href}?cache=${Date.now()}`);
 
   const range = { sri: 0, sci: 0, eri: 0, eci: 0 };
@@ -237,7 +236,63 @@ try {
     false,
   );
 
-  console.log('HTML clipboard security regression passed: spans, aggregate work, bounds, nesting, and DOM traversal are bounded.');
+  const quoted = [['a\tb', 'line one\r\nline two', 'a"b'], ['c', '', '']];
+  assert.deepEqual(parseTsvRows(formatTsvRows(quoted)), quoted);
+  const grid = new DataProxy('Clipboard');
+  grid.pasteFromText('a\tb\r\nc\td\n');
+  assert.equal(grid.rows.getCell(1, 1).text, 'd');
+  const before = structuredClone(grid.getData());
+  const undoCount = grid.history.undoItems.length;
+  for (const source of [
+    '\t'.repeat(16_384),
+    'a\n'.repeat(100_001),
+    ('\t'.repeat(499) + '\n').repeat(501),
+    'a'.repeat(4 * 1024 * 1024 + 1),
+  ]) {
+    assert.equal(grid.pasteFromText(source), 'rejected');
+  }
+  grid.selector.range.sri = 99_999;
+  grid.selector.range.sci = 16_383;
+  assert.equal(grid.pasteFromText('one\ntwo'), 'rejected');
+  assert.equal(grid.pasteFromText('one\ttwo'), 'rejected');
+  assert.deepEqual(grid.getData(), before, 'a rejected paste must not change the worksheet');
+  assert.equal(grid.history.undoItems.length, undoCount);
+  grid.pasteFromText('"one\ttwo\nthree"\r\n');
+  assert.equal(grid.rows.getCell(99_999, 16_383).text, 'one\ttwo\nthree');
+
+  const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  try {
+    let input = 'one\ttwo';
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true, value: { clipboard: { readText: async () => input } },
+    });
+    const system = new DataProxy('System');
+    let resets = 0;
+    let events = 0;
+    let changes = 0;
+    let rejections = 0;
+    system.change = () => { changes++; };
+    const paste = () => system.pasteFromSystemClipboard(() => { resets++; }, () => { events++; }, () => { rejections++; });
+    system.selector.setIndexes(0, 16_383);
+    await paste();
+    assert.deepEqual([resets, events, changes], [0, 0, 0]);
+    assert.equal(system.rows.getCell(0, 16_383), null);
+    system.selector.setIndexes(0, 0);
+    input = '\t'.repeat(16_384);
+    await paste();
+    assert.deepEqual([resets, events, changes], [0, 0, 0]);
+    system.rows.setCell(0, 1, { text: 'locked', editable: false });
+    input = 'one\ttwo\r\nthree\tfour';
+    await paste();
+    assert.equal(system.rows.getCell(0, 1).text, 'locked');
+    assert.equal(system.rows.getCell(1, 1).text, 'four');
+    assert.deepEqual([resets, events, changes], [1, 1, 1], 'one update per accepted paste');
+    assert.equal(rejections, 2, 'both blocked pastes notify the caller');
+  } finally {
+    if (previousNavigator) Object.defineProperty(globalThis, 'navigator', previousNavigator);
+    else delete globalThis.navigator;
+  }
+  console.log('HTML and plain-text clipboard security regression passed.');
 } finally {
   if (previousWindow === undefined) delete globalThis.window;
   else globalThis.window = previousWindow;

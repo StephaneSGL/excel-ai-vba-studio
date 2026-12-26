@@ -1,4 +1,7 @@
 /** Excel / WPS clipboard TSV: tab-separated, quoted fields may contain newlines. */
+import { SPREADSHEET_LIMITS } from '../../spreadsheet_limits';
+
+const MAX_TEXT_CLIPBOARD_CHARACTERS = 4 * 1024 * 1024;
 
 function needsTsvQuoting(text) {
   return /[\t\r\n"]/.test(text);
@@ -23,8 +26,41 @@ export function formatTsvRows(rows) {
   return lines.join('\n');
 }
 
-export function parseTsvRows(text) {
+// Count fields, including empty ones, before allocating rows or decoding text.
+// Quoted tabs and line breaks stay inside their field, and CRLF is one break.
+function fitsTsvBudget(text, startRow, startColumn) {
+  if (typeof text !== 'string' || text.length > MAX_TEXT_CLIPBOARD_CHARACTERS
+    || !Number.isSafeInteger(startRow) || startRow < 0 || startRow >= SPREADSHEET_LIMITS.rows
+    || !Number.isSafeInteger(startColumn) || startColumn < 0 || startColumn >= SPREADSHEET_LIMITS.columns) return false;
+  let quoted = false;
+  let row = startRow;
+  let column = startColumn;
+  let fields = 1;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '"') {
+      if (quoted && text[i + 1] === '"') i += 1;
+      else quoted = !quoted;
+    } else if (!quoted && ch === '\t') {
+      column += 1;
+      fields += 1;
+      if (column >= SPREADSHEET_LIMITS.columns) return false;
+    } else if (!quoted && (ch === '\r' || ch === '\n')) {
+      if (ch === '\r' && text[i + 1] === '\n') i += 1;
+      if (i + 1 === text.length) break;
+      row += 1;
+      column = startColumn;
+      fields += 1;
+      if (row >= SPREADSHEET_LIMITS.rows) return false;
+    }
+    if (fields > SPREADSHEET_LIMITS.cells) return false;
+  }
+  return true;
+}
+
+export function parseTsvRows(text, startRow = 0, startColumn = 0) {
   if (!text) return [];
+  if (!fitsTsvBudget(text, startRow, startColumn)) return null;
 
   const rows = [];
   let row = [];
@@ -46,8 +82,9 @@ export function parseTsvRows(text) {
         i += 1;
         continue;
       }
-      field += ch;
-      i += 1;
+      const start = i;
+      while (i < text.length && text[i] !== '"') i += 1;
+      field += text.slice(start, i);
       continue;
     }
 
@@ -85,8 +122,9 @@ export function parseTsvRows(text) {
       continue;
     }
 
-    field += ch;
-    i += 1;
+    const start = i;
+    while (i < text.length && !'"\t\r\n'.includes(text[i])) i += 1;
+    field += text.slice(start, i);
   }
 
   if (inQuotes) {

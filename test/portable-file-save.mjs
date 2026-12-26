@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { promises as fs } from 'node:fs';
+import { mock } from 'node:test';
 import { build } from 'esbuild';
 import { mkdtemp, mkdir, readFile, writeFile, chmod, stat, symlink, link, readdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -77,8 +79,29 @@ try {
   const original = Buffer.from('synthetic original bytes');
   const edited = Buffer.from('synthetic edited bytes');
   assert.equal(await createPortableFile(file, original), digest(original));
+  if (process.platform === 'linux') {
+    assert.equal((await stat(file)).mode & 0o777, 0o600, 'new copies are private to the owner');
+  }
   await assert.rejects(createPortableFile(file, edited), /already exists/);
   assert.deepEqual(await readFile(file), original);
+  // Only link is simulated. Staging, synchronization and cleanup use the real filesystem.
+  const unsupported = join(temp, 'unsupported.xlsx');
+  for (const code of ['ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'ENOSYS', 'EXDEV', 'ENOSPC']) {
+    const failure = Object.assign(new Error(code), { code, syscall: 'link' });
+    const blocked = mock.method(fs, 'link', async () => { throw failure; });
+    try {
+      await assert.rejects(createPortableFile(unsupported, edited), error => {
+        if (code === 'ENOSPC') return error === failure;
+        assert.match(error.message, /choose a writable .*hard links/i);
+        assert.equal(error.cause, failure);
+        return true;
+      });
+    } finally {
+      blocked.mock.restore();
+    }
+    await assert.rejects(stat(unsupported), { code: 'ENOENT' });
+    assert.deepEqual((await readdir(temp)).filter(name => name.startsWith('.excel-ai-save-')), []);
+  }
   let createChecks = 0;
   const cancelledDestination = join(temp, 'cancelled-new.xlsx');
   await assert.rejects(createPortableFile(cancelledDestination, edited, () => {
