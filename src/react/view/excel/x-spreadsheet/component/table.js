@@ -123,27 +123,8 @@ export function renderCell(draw, data, rindex, cindex, yoffset = 0) {
       draw.restore();
     }
     // render text
-    let cellText = '';
-    if (!data.settings.evalPaused) {
-      cellText = _cell.render(cell.text || '', formulam, (y, x) => {
-        const refCell = data.rows.getCell(x, y);
-        return (refCell && refCell.text) ? refCell.text : '';
-      });
-    } else {
-      cellText = cell.text || '';
-    }
-    if (
-      cell.formulaResult !== undefined
-      && `${cell.text || ''}`.startsWith('=')
-      && (
-        cellText === cell.text
-        || /[\[\]@]/.test(cell.text)
-        || cellText == null
-        || `${cellText}`.includes('#NAME?')
-      )
-    ) {
-      cellText = cell.formulaResult;
-    }
+    let cellText = _cell.render(cell, formulam,
+      (column, row) => data.rows.getCell(row, column), data.settings.evalPaused);
     const formatter = style.format ? formatm[style.format] : undefined;
     if (formatter) {
       cellText = formatter.render(cellText);

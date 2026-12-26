@@ -43,7 +43,7 @@ import {
     StyleRegistry,
 } from './excel_styles';
 import { mergeHyperlinkMaps, readCellHyperlink } from './excel_hyperlink';
-import { readWorksheetBackgroundImage, readWorksheetImages } from './excel_images';
+import { inspectDrawingAnchors, readWorksheetBackgroundImage, readWorksheetImages } from './excel_images';
 import { readWorksheetValidations } from './excel_validation';
 import {
     isWorksheetProtected,
@@ -406,6 +406,8 @@ const prepareExcelJsWorkbook = async (buffer: ArrayBuffer) => {
             : { xml: prefixed.xml, changed: false };
         if (/^xl\/worksheets\/[^/]+\.xml$/i.test(name)) {
             inspectWorksheetSemantics(normalized.xml, semanticBudget);
+        } else if (/^xl\/drawings\/[^/]+\.xml$/i.test(name)) {
+            inspectDrawingAnchors(normalized.xml);
         } else if (name.toLowerCase() === 'xl/workbook.xml') {
             inspectWorkbookSemantics(normalized.xml, semanticBudget);
         } else if (name.toLowerCase() === 'xl/sharedstrings.xml') {
@@ -503,7 +505,10 @@ const convertExcelJsWorksheet = (
             if (styleIndex != null) cellData.style = styleIndex;
             if (editable !== undefined) cellData.editable = editable;
             const cachedResult = formulaResult(cell);
-            if (cachedResult !== undefined) cellData.formulaResult = cachedResult;
+            if (cachedResult !== undefined) {
+                cellData.formulaSource = text;
+                cellData.formulaResult = cachedResult;
+            }
             cells[ci] = cellData;
             if (ci + 1 > maxCols) maxCols = ci + 1;
             if (ri + 1 > maxRow) maxRow = ri + 1;
@@ -687,7 +692,10 @@ const convertSheetJsWorksheet = (
         if (!text) continue;
         const row = (rows[ri] ??= { cells: {} });
         if (typeof row !== 'object') spreadsheetLimit('invalid sparse row');
-        row.cells[ci] = { text };
+        row.cells[ci] = importedText(text);
+        if (typeof cell.v === 'number' && Number.isFinite(cell.v)) {
+            row.cells[ci].sourceScalar = { text, kind: 'number', value: cell.v };
+        }
         maxCols = Math.max(maxCols, ci + 1);
         maxRow = Math.max(maxRow, ri + 1);
     }
@@ -794,7 +802,7 @@ const loadCsv = async (buffer: ArrayBuffer): Promise<ExcelData> => {
         if (index < MAX_ROWS_TO_CHECK) widthSample.push(row);
         const cells: Record<number, CellData> = {};
         for (let column = 0; column < row.length; column += 1) {
-            if (row[column] !== '') cells[column] = { text: row[column] };
+            if (row[column] !== '') cells[column] = importedText(row[column]);
         }
         // SheetJS and the dense export guard derive bounds from stored cells.
         // Keep at most three empty fields, all counted by the parser.
@@ -821,6 +829,11 @@ const loadCsv = async (buffer: ArrayBuffer): Promise<ExcelData> => {
         }],
     };
 };
+
+// A literal leading '=' from a text field must survive conversion to XLSX.
+function importedText(text: string): CellData {
+    return text.startsWith('=') ? { text, sourceScalar: { text, kind: 'string', value: text } } : { text };
+}
 
 const isCsvExt = (ext: string) => /csv|tsv/.test(ext.toLowerCase());
 const isOdsExt = (ext: string) => ext.toLowerCase().includes('ods');

@@ -85,10 +85,15 @@ assert.ok(
   'the webview message receiver must be registered before HTML can post ready',
 );
 assert.match(panel, /workspace\.applyEdit/, 'VBA Studio saves must update real VS Code documents');
+assert.doesNotMatch(
+  panel,
+  /onDidSaveTextDocument|handleExternalDocumentSave/,
+  'ordinary editor saves must remain local, including Copilot edits',
+);
 assert.match(
   panel,
-  /onDidSaveTextDocument[\s\S]+?writebackService\.applySource/,
-  'saved Copilot edits must trigger automatic workbook reinjection',
+  /requestStudioAction[\s\S]+?requestWebviewAction[\s\S]+?writebackService\.applySource\([\s\S]+?approval\.workbookSha256/,
+  'explicit Studio writes require a host approval tied to the workbook snapshot',
 );
 assert.match(
   panel,

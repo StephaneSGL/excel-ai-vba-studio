@@ -36,7 +36,7 @@ Portable mode checks preservation requirements before enabling edits and again i
 
 The portable editor rebuilds an XLSX from the grid. It checks every worksheet against the workbook's relationships and accepts only metadata it knows how to regenerate. A workbook created by another application can therefore open read-only on Linux, even if its cells look simple. Examples include custom themes, document properties, hidden gridlines and unsupported styles. Use the original application for those files.
 
-Local Linux saves stage the replacement, preserve the source ownership, permissions, POSIX ACLs and extended attributes, and keep the previous workbook bytes in an adjacent `.excel-ai-vba-backups` directory. This requires GNU coreutils `cp` at `/usr/bin/cp`. If attribute preservation fails or the source contents or metadata change during saving, the original file stays in place. The staged writer refuses symbolic links and hard-linked source files. Recovery copies protect workbook contents only. Windows keeps its existing in-place writer to retain NTFS origin streams.
+Local Linux saves stage the replacement, preserve the source ownership, permissions, POSIX ACLs and extended attributes, and keep the previous workbook bytes in an adjacent `.excel-ai-vba-backups` directory. This requires GNU coreutils `cp` at `/usr/bin/cp`. If attribute preservation fails or the source contents or metadata change during saving, the original file stays in place. The staged writer refuses symbolic links and hard-linked source files. Recovery copies protect workbook contents only. Windows retains the checked file handle for the entire in-place write. This preserves NTFS permissions and named streams and prevents a path swap from redirecting the write. Keep a backup in case of interruption during a write.
 
 New local workbooks and Save As copies require an unused filename and a folder that supports hard links. This lets the editor install the complete file without replacing an existing one. On Linux, new files start private to the owner (mode `0600`). Check permissions before sharing a copy.
 
@@ -48,10 +48,10 @@ New local workbooks and Save As copies require an unused filename and a folder t
 | Format | Workbook grid | VBA workspace | Bounded AI context |
 | --- | --- | --- | --- |
 | `.xlsx` | Read and edit | Working project without embedded macros | Yes |
-| `.csv`, `.tsv` | Read and edit | Not applicable | Yes |
+| `.csv`, `.tsv` | Read and edit | Not applicable | No |
 | `.xlsm` | Targeted cell and formatting editing | Yes, when Excel policy allows it | Yes |
-| `.xls` | Protected read-only view | Yes, when Excel policy allows it | Yes |
-| `.xlsb` | No integrated grid | Yes, when Excel policy allows it | Yes |
+| `.xls` | Protected read-only view | No hidden Excel automation | No |
+| `.xlsb` | No integrated grid | No hidden Excel automation | No |
 
 - Workbook grid in a VS Code editor tab.
 - Theme colors, conditional formatting, comments, and worksheet protection preserved in `.xlsx` workbooks.
@@ -62,7 +62,7 @@ New local workbooks and Save As copies require an unused filename and a folder t
 - Light, dark, and high-contrast themes synchronized with the active VS Code theme.
 - `.bas`, `.cls`, and `.frm` editing in VS Code, including an interactive, non-executing preview for exported UserForms.
 - VBA workspace root and generated `.github/copilot-instructions.md` so GitHub Copilot can index exported sources.
-- Automatic transactional reinjection when supported `.bas`, `.cls`, or existing `.frm` code is saved.
+- Saving an exported `.bas`, `.cls` or `.frm` in the text editor changes only the local file. Use the explicit write action in VBA Studio to update the workbook after reviewing the confirmation.
 - Standard-module and class creation from VBA Studio or GitHub Copilot.
 - Targeted `.xlsm` value, formula, cell-style, explicit row/column dimension, and supported conditional-formatting editing through an isolated Excel working copy, with conflict detection, persistent backup, and atomic replacement.
 - Real Excel tables are preserved as `ListObject` instances. Multiple disjoint tables may use the same columns, with independent names, filters, stripes, and built-in styles. Existing totals rows are inventoried and preserved, but native creation, totals transitions, and resizing a table that already has totals are refused because Excel would move cells and rewrite formula references.
@@ -72,7 +72,7 @@ New local workbooks and Save As copies require an unused filename and a folder t
 - Explicit handoff to the real workbook in Microsoft Excel or its native VBE.
 - Bounded local Markdown and JSON exports for values, formulas, formats, tables, charts, names, links, validations, comments, connections, and permitted VBA metadata.
 - Referencable AI tools `#excelVbaWorkbook`, `#excelVbaWriteModule`, `#excelVbaDesignWorkbook`, and `#excelWorkbookDesign`, invoked only on request.
-- First-time `.bas` or `.cls` write-back for an eligible `.xlsx` creates a new sibling `.xlsm`, preserves the original byte-for-byte, and returns the exact target path for subsequent writes. Conversion is refused when Windows origin metadata is present or its absence cannot be verified.
+- First-time `.bas` or `.cls` write-back for an eligible `.xlsx` creates a new sibling `.xlsm`, preserves the original byte-for-byte, and returns the exact target path for subsequent writes. Conversion is refused when a named stream is present or the stream inventory cannot be verified.
 - `#excelVbaDesignWorkbook` creates complete UserForms with real designer/`.frx` streams, adds supported visual controls, and creates worksheet Form Control buttons assigned to macros in an existing `.xlsm`.
 - The VBA Controls view inventories worksheet Form Control buttons and ActiveX controls, resolves their public macro targets, and displays a static button-to-macro-to-UserForm flow without running VBA.
 - Existing Form Control buttons can be reassigned, and supported worksheet ActiveX buttons can be created or bound to verified macros through the transactional VBA Designer.
@@ -170,7 +170,7 @@ The Visual Studio Marketplace release is not available yet. This public reposito
 4. Export local context only when you need to inspect it.
 5. Reference `#excelVbaWorkbook` explicitly from a compatible VS Code AI chat.
 6. Use **Open VBA Studio in VS Code** to open a separate Developer window containing the project, controls graph, and real exported sources.
-7. Edit and save a supported `.bas`, `.cls`, or existing `.frm` file. For `.xlsx`, the first `.bas`/`.cls` write creates a sibling `.xlsm`; continue on the returned target. Existing macro-enabled workbooks use validated transactional replacement.
+7. Review the component in VBA Studio and confirm the explicit write to the workbook. For `.xlsx`, the first `.bas`/`.cls` write creates a sibling `.xlsm`; continue on the returned target. Existing macro-enabled workbooks use validated transactional replacement.
 8. Reference `#excelVbaDesignWorkbook` to create a UserForm, add or reposition supported controls, assign complete control/UserForm event procedures, create or reassign a worksheet Form Control button, or create/bind a permitted worksheet ActiveX control in an existing `.xlsm`.
 9. Use the Insert ribbon or reference `#excelWorkbookDesign` to create and edit native tables and charts. See [the complete choices and limits](docs/CHARTS-AND-TABLES.md).
 
@@ -259,7 +259,10 @@ The published bundle starts from `src/extension.ts` and registers only the inten
 - The Center can refresh or copy its local report, open the extension settings, and expose contextual links to Microsoft 365 Apps, Intune, Purview, or GPO diagnostics for an already authorized administrator. It deliberately does not open the inspected workbook; Excel must be started separately before consulting **Developer > Macro Security**. Opening a portal grants no role. The extension never changes Group Policy, Intune, Cloud Policy, Purview, Trust Center, AccessVBOM, ActiveX, Trusted Locations, Mark of the Web, or the registry.
 - Modern OPC `LabelInfo.xml` and correctly related historical custom properties are parsed structurally. Any stored technical name, tenant ID, method, date, and content-marking bits are shown as unauthenticated local declarations; they do not establish the current display name, confidentiality rank, tenant authenticity, or encryption state.
 - `unknown` means that the final Excel decision cannot be proven from local static evidence. Cloud assignment, certificate trust, antivirus decisions, and policy conflicts can still require confirmation by an administrator or by Excel itself.
+- Hidden Excel automation accepts inspectable XLSX and XLSM files only. It refuses packages with connections, queries, external data, pivot caches, automatic refresh settings or unsupported data parts before opening the workbook. This check provides no network isolation.
 - Events, link updates, alerts, and automatic calculation are disabled during controlled analysis.
+- Formula previews and image coordinates have size limits. CSV, TSV and clipboard output add a leading apostrophe to formula-like text. Use XLSX for typed formulas.
+- Reopening a generated project requires the matching host record and user approval. Re-export older projects to establish this association. If an application holds the workbook open for writing, close it before starting the export.
 - The extension never changes Excel's **Trust access to the VBA project object model** setting or the Windows registry.
 - First-time `.xlsx` VBA bootstrap requires that the user has already enabled Excel's VBA project object-model access. It uses a hidden, owned Excel process with macros disabled, creates only the exact sibling `.xlsm`, verifies `vbaProject.bin`, and leaves the source hash unchanged.
 - Any path containing the exact `.excel-ai-vba-backups` component is refused as a write target because it is reserved for recovery copies.

@@ -5594,6 +5594,7 @@ Assert-OoxmlPackageHasNoXlmMacroSheets $workPath
         $blankWorkbook = $workbooks.Add(-4167)
         $excel.Calculation = -4135
         $excel.CalculateBeforeSave = $false
+        Assert-OoxmlOfflineAutomation $workPath
         Set-ExcelAutomationSafety $excel
         $workbook = $workbooks.Open($workPath, 0, $false)
         Assert-ExcelAutomationSafety $excel
@@ -5628,6 +5629,7 @@ Assert-OoxmlPackageHasNoXlmMacroSheets $workPath
             $workbook.Close($false)
             Release-ComObject $workbook
             $workbook = $null
+            Assert-OoxmlOfflineAutomation $workPath
             Set-ExcelAutomationSafety $excel
             $workbook = $workbooks.Open($workPath, 0, $true)
             Assert-ExcelAutomationSafety $excel

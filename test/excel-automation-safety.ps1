@@ -111,8 +111,11 @@ namespace ExcelAutomationSafetyTest {
         foreach ($name in $streams) { [pscustomobject]@{ Stream = $name } }
     }
     $failRead = $false
-    $streams = @(':$DATA', 'OtherMetadata')
+    $streams = @(':$DATA')
     Assert-UnmarkedBootstrapWorkbook 'source.xlsx'
+    $streams = @(':$DATA', 'OtherMetadata')
+    Assert-Refused { Assert-UnmarkedBootstrapWorkbook 'source.xlsx' } 'Conversion must refuse to discard any named stream.'
+    $streams = @(':$DATA')
     $streams += 'ZoNe.IdEnTiFiEr:$DATA'
     Assert-Refused { Assert-UnmarkedBootstrapWorkbook 'source.xlsx' } 'An origin tag added during conversion must stop publication.'
     $streams = @()
@@ -136,6 +139,9 @@ foreach ($name in @('Release-ComObject', 'Ensure-ExcelSession', 'Cleanup-Excel',
 }
 
 # All test objects below are synthetic; no COM object or workbook is opened.
+function Assert-OoxmlOfflineAutomation([string]$Path) {
+    Assert-Test ($Path -ceq 'synthetic.xlsx') 'The exact mock workbook must be preflighted.'
+}
 $script:fakeProcess = [ExcelAutomationSafetyTest.Process]::new()
 $script:fakeExcel = $null
 $script:preexistingIds = @()

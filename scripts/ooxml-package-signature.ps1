@@ -557,3 +557,87 @@ function Assert-OoxmlPackageHasNoXlmMacroSheets {
         throw 'Excel 4.0 macro-sheet verification failed; automated open refused: unknown XLM state.'
     }
 }
+
+# UpdateLinks=0 does not control every Excel data provider. Refuse connected
+# packages before hidden Excel opens them. This is not a network sandbox.
+function Assert-OoxmlOfflineAutomation {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if ([IO.Path]::GetExtension($Path) -inotIn @('.xlsx', '.xlsm')) {
+        throw 'Hidden Excel opening requires an inspectable XLSX or XLSM workbook.'
+    }
+    $archive = $null
+    try {
+        $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+        $entries = Get-OpcEntryMap $archive
+        $types = Get-OpcContentTypes $entries
+        if (-not $entries.ContainsKey('/xl/workbook.xml') -or -not $entries.ContainsKey('/_rels/.rels')) {
+            throw 'The XML workbook or its root relationships are missing.'
+        }
+        $risky = 'connections?|querytables?|powerquery|mashup|pivotcache|external(link|reference|data)|linkeddata|linkedentity|webextension|datamodel|richdata|olap|odcfile'
+        [long]$bytes = 0
+        [long]$nodes = 0
+        foreach ($part in $entries.Keys) {
+            if ($part -ieq '/[Content_Types].xml') { continue }
+            $type = Get-OpcEffectiveContentType $types $part
+            if (-not $type -or $type -imatch $risky -or $part -imatch $risky -or
+                $part -imatch '^/(customXml|xl/(model|queries|embeddings|customData|linkedDataTypes))/|[.](odc|iqy|dqy|rqy|oqy|udl)$') {
+                throw 'Unverified or connected data part.'
+            }
+            if ($part -imatch '[.]rels$') {
+                $bytes += $entries[$part].Length
+                if ($bytes -gt 64MB) { throw 'Relationship inspection limit exceeded.' }
+                foreach ($rel in @(Read-OpcRelationships $entries[$part])) {
+                    if ($rel.Type -imatch $risky) { throw 'Connected data relationship.' }
+                    if ($rel.TargetMode -ceq 'External' -and
+                        $rel.Type -ceq 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink') { continue }
+                    if (($rel.TargetMode -and $rel.TargetMode -cne 'Internal') -or $rel.Target -match '^[a-zA-Z][a-zA-Z0-9+.-]*:|^//|\\') {
+                        throw 'Unverified external relationship.'
+                    }
+                }
+                continue
+            }
+            if ($part -inotmatch '[.](xml|vml)$' -and $type -inotmatch '(\+|/)xml$') {
+                # Known passive media and the ordinary VBA/control binaries are
+                # governed by the separate Office automation and macro policies.
+                if ($part -imatch '^/xl/(vbaProject(Signature(Agile|V3)?)?[.]bin|(printerSettings/printerSettings|activeX/activeX)\d+[.]bin)$' -or
+                    ($part -imatch '^/xl/media/' -and $type -imatch '^image/')) { continue }
+                throw 'Uninspectable binary data part.'
+            }
+            $entry = $entries[$part]
+            $bytes += $entry.Length
+            if ($entry.Length -gt 16MB -or $bytes -gt 64MB) { throw 'XML inspection limit exceeded.' }
+            $stream = $null; $reader = $null
+            try {
+                $stream = $entry.Open()
+                $settings = New-Object Xml.XmlReaderSettings
+                $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+                $settings.XmlResolver = $null
+                $settings.MaxCharactersInDocument = 16MB
+                $reader = [Xml.XmlReader]::Create($stream, $settings)
+                while ($reader.Read()) {
+                    if (++$nodes -gt 2000000 -or $reader.Depth -gt 128) { throw 'XML structure inspection limit exceeded.' }
+                    if ($reader.NodeType -ne [Xml.XmlNodeType]::Element) { continue }
+                    if ($reader.LocalName -imatch $risky -or $reader.LocalName -imatch '^(dbPr|olapPr|webPr|textPr|dataFeedPr|refresh.*)$') {
+                        throw 'Connected workbook feature.'
+                    }
+                    if ($reader.HasAttributes) {
+                        while ($reader.MoveToNextAttribute()) {
+                            if (++$nodes -gt 2000000) { throw 'XML attribute inspection limit exceeded.' }
+                            if ($reader.LocalName -imatch 'refresh|^(connectionId|odcFile|sourceFile|backgroundQuery|queryTableId)$') {
+                                throw 'Automatic data refresh cannot be excluded.'
+                            }
+                        }
+                        [void]$reader.MoveToElement()
+                    }
+                }
+            } finally {
+                if ($null -ne $reader) { $reader.Dispose() }
+                if ($null -ne $stream) { $stream.Dispose() }
+            }
+        }
+    } catch {
+        throw ('Hidden Excel opening refused. Verify external data connections and workbook format. ' + $_.Exception.Message)
+    } finally {
+        if ($null -ne $archive) { $archive.Dispose() }
+    }
+}

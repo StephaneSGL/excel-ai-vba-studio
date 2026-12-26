@@ -55,7 +55,8 @@ const MAX_VBA_DESIGN_REQUEST_BYTES = 1024 * 1024;
 const MAX_CUSTOM_ACTIVEX_PROGIDS = 32;
 const ACTIVEX_PROGID_PATTERN = /^[A-Za-z][A-Za-z0-9_.-]{1,127}$/;
 const DEVELOPER_MARKER_NAME = '.excel-ai-vba-studio-project.json';
-const MAX_DEVELOPER_MARKER_BYTES = 64 * 1024;
+const DEVELOPER_BINDING_PREFIX = 'vbaDeveloperBinding.';
+const MAX_DEVELOPER_MARKER_BYTES = 1024;
 
 interface PowerShellRunOptions {
 	progress?: vscode.Progress<{ message?: string }>;
@@ -104,15 +105,20 @@ interface VbaDesignerProcessResult {
 	designerVerified?: unknown;
 }
 
-interface DeveloperWorkspaceMarker {
-	schemaVersion: 1;
+interface DeveloperWorkspaceBinding {
+	id: string;
 	workbookPath: string;
 	workbookSha256: string;
-	baseName: string;
-	outputDirectory: string;
-	markdownPath: string;
-	jsonPath: string;
-	vbaDirectory: string;
+}
+
+function developerBindingKey(workspaceDirectory: string): string {
+	return DEVELOPER_BINDING_PREFIX + createHash('sha256').update(workspaceDirectory).digest('hex');
+}
+
+interface ExportReceipt {
+	sourceSha256: string;
+	markdownSha256: string;
+	jsonSha256: string;
 }
 
 function isUri(value: unknown): value is vscode.Uri {
@@ -333,7 +339,11 @@ async function terminateExactExcelProcess(
 export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 	private readonly outputChannel = vscode.window.createOutputChannel('Excel AI & VBA Studio');
 	private readonly contextChangeEmitter = new vscode.EventEmitter<void>();
-	private readonly runningExports = new Map<string, Promise<ExportContext | undefined>>();
+	private readonly runningExports = new Map<string, Promise<ExportContext>>();
+	private readonly approvedReads = new WeakMap<ExportContext, {
+		approval: NonNullable<ExportOptions['readApproval']>;
+		text: string;
+	}>();
 	private readonly vbaStudioPanel: VbaStudioPanel;
 	private readonly vbaWritebackService: VbaWritebackService;
 	private readonly officeSecurityService: OfficeSecurityService;
@@ -352,8 +362,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		this.vbaStudioPanel = new VbaStudioPanel(
 			this.outputChannel,
 			this.vbaWritebackService,
-			(workbookUri, operations, cancellationToken) =>
-				this.designVbaFromTool(workbookUri, operations, cancellationToken),
+			(workbookUri, operations, cancellationToken, approval) =>
+				this.designVbaFromTool(workbookUri, operations, cancellationToken, approval),
 			async (workbookUri, showVbe) => {
 				await this.openExcel(workbookUri, showVbe);
 			}
@@ -523,13 +533,13 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		workbookUri: vscode.Uri,
 		operations: VbaDesignToolInput['operations'],
 		cancellationToken?: vscode.CancellationToken,
-		authorization?: ToolMutationAuthorization
+		authorization?: ToolMutationAuthorization & { readonly viaStudio?: true }
 	): Promise<VbaDesignToolResult> {
 		if (cancellationToken?.isCancellationRequested) {
 			throw new vscode.CancellationError();
 		}
 		const canonicalUri = await canonicalizeWorkbookUri(workbookUri);
-		if (authorization && authorization.workbookUri.fsPath !== canonicalUri.fsPath) throw new Error('La cible ne correspond pas à la confirmation IA.');
+		if (authorization && authorization.workbookUri.fsPath !== canonicalUri.fsPath) throw new Error('La cible ne correspond pas à la confirmation.');
 		await authorization?.assertUnchanged();
 		assertNotManagedBackupPath(canonicalUri.fsPath);
 		await assertOoxmlPackageUnsignedForMutation(canonicalUri.fsPath);
@@ -581,7 +591,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			workbookPath: canonicalUri.fsPath,
 			expectedWorkbookSha256,
 			// Only manual Studio actions may use third-party classes.
-			allowedCustomActiveXProgIds: authorization ? [] : allowedCustomActiveXProgIds(canonicalUri),
+			allowedCustomActiveXProgIds: authorization && !authorization.viaStudio ? [] : allowedCustomActiveXProgIds(canonicalUri),
 			operations
 		});
 		if (
@@ -1201,7 +1211,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			'Pour créer, modifier ou supprimer de vrais tableaux ListObject et graphiques ChartObject éditables dans un XLSX ou XLSM, utiliser #excelWorkbookDesign avec des plages A1 locales simples. Plusieurs tableaux disjoints peuvent utiliser les mêmes colonnes.',
 			"Pour les contrôles ActiveX, #excelVbaDesignWorkbook accepte uniquement les types MSForms intégrés. Ne fournis aucun ProgID.",
 			'Ne déclarer une écriture réussie qu’après le résultat de #excelVbaWriteModule, #excelVbaDesignWorkbook ou #excelWorkbookDesign, puis indiquer exactement targetWorkbookPath.',
-			'Les fichiers de ce dossier restent une copie de travail tant qu’aucun outil d’écriture ou enregistrement synchronisé n’a confirmé la modification du classeur.'
+			'Enregistrer ces fichiers dans VS Code modifie uniquement la copie locale. Pour écrire dans le classeur, utilisez un outil d’écriture confirmé ou Enregistrer dans le Studio VBA et confirmez la modification.'
 		];
 		await fs.promises.writeFile(
 			instructionsPath,
@@ -1521,8 +1531,9 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		paths: ExportPaths,
 		settings: ExcelAiSettings,
 		includeVba: boolean,
+		expectedSourceSha256: string,
 		cancellationToken: vscode.CancellationToken
-	): Promise<void> {
+	): Promise<ExportReceipt> {
 		const { exportsRoot } = await this.ensureStorage();
 		await assertOwnedDirectory(paths.outputDirectory, exportsRoot);
 		await assertOwnedDirectory(paths.vbaDirectory, paths.outputDirectory);
@@ -1538,6 +1549,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			[
 				'-WorkbookPath',
 				paths.workbookPath,
+				'-ExpectedSourceSha256',
+				expectedSourceSha256,
 				'-StorageRoot',
 				exportsRoot,
 				'-OutputPath',
@@ -1566,29 +1579,55 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 					`L’export PowerShell a échoué avec le code ${result.code}.`
 			);
 		}
+		const receipt = JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1) || '{}');
+		if (
+			receipt?.success !== true || receipt.includeVba !== includeVba ||
+			typeof receipt.sourcePath !== 'string' || !sameFile(receipt.sourcePath, paths.workbookPath) ||
+			receipt.sourceSha256 !== expectedSourceSha256 ||
+			!['markdownSha256', 'jsonSha256'].every(key => typeof receipt[key] === 'string' && /^[0-9a-f]{64}$/.test(receipt[key]))
+		) {
+			throw new Error("L'export ne correspond pas au classeur ou au mode demandé.");
+		}
+		return receipt;
 	}
 
-	private async validateContextOutputs(paths: ExportPaths): Promise<void> {
+	private async validateContextOutputs(paths: ExportPaths, receipt?: ExportReceipt) {
 		const { exportsRoot } = await this.ensureStorage();
 		await assertOwnedDirectory(paths.outputDirectory, exportsRoot);
-		await assertNoReparsePointChain(paths.markdownPath, paths.outputDirectory);
-		await assertNoReparsePointChain(paths.jsonPath, paths.outputDirectory);
-		const [markdownText, jsonText] = await Promise.all([
-			fs.promises.readFile(paths.markdownPath, 'utf8'),
-			fs.promises.readFile(paths.jsonPath, 'utf8')
-		]);
-		if (!markdownText.trim()) {
-			throw new Error('Le contexte Markdown généré est vide.');
+		async function readOutput(file: string, expected?: string) {
+			await assertNoReparsePointChain(file, paths.outputDirectory);
+			const chunks: Buffer[] = [];
+			for await (const chunk of fs.createReadStream(file, { end: MAX_GENERATED_FILE_BYTES })) {
+				chunks.push(chunk as Buffer);
+			}
+			const bytes = Buffer.concat(chunks);
+			if (bytes.length > MAX_GENERATED_FILE_BYTES) {
+				throw new Error('Le contexte généré dépasse la limite de 16 Mio par fichier. Réduisez maxRows ou maxColumns.');
+			}
+			if (expected && createHash('sha256').update(bytes).digest('hex') !== expected) {
+				throw new Error("Le contexte généré a changé depuis l'export.");
+			}
+			return bytes.toString('utf8').replace(/^\uFEFF/, '');
 		}
-		if (
-			Buffer.byteLength(markdownText, 'utf8') > MAX_GENERATED_FILE_BYTES ||
-			Buffer.byteLength(jsonText, 'utf8') > MAX_GENERATED_FILE_BYTES
-		) {
-			throw new Error(
-				'Le contexte généré dépasse la limite de sécurité de 16 Mio par fichier. Réduisez maxRows ou maxColumns.'
-			);
+		const markdown = await readOutput(paths.markdownPath, receipt?.markdownSha256);
+		if (!markdown.trim()) throw new Error('Le contexte Markdown généré est vide.');
+		const json = await readOutput(paths.jsonPath, receipt?.jsonSha256);
+		JSON.parse(json);
+		return { markdown, json };
+	}
+
+	// Serialize writers to the same working directory. Every request runs
+	// its own exporter with its own source hash, scope and cancellation.
+	private async enqueueExport(outputDirectory: string, operation: () => Promise<ExportContext>): Promise<ExportContext> {
+		const key = outputDirectory.toLocaleLowerCase('en-US');
+		const previous = this.runningExports.get(key) || Promise.resolve();
+		const current = previous.catch(() => undefined).then(operation);
+		this.runningExports.set(key, current);
+		try {
+			return await current;
+		} finally {
+			if (this.runningExports.get(key) === current) this.runningExports.delete(key);
 		}
-		JSON.parse(jsonText.replace(/^\uFEFF/, ''));
 	}
 
 	async exportWorkbook(
@@ -1629,23 +1668,30 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			return undefined;
 		}
 
-		if (options.readApproval && options.readApproval.workbookUri.fsPath !== canonicalUri.fsPath) {
-			throw new Error('La cible de lecture a changé depuis la confirmation.');
+		const { readApproval } = options;
+		if (readApproval && (
+			readApproval.workbookUri.fsPath !== canonicalUri.fsPath ||
+			!/^[0-9a-f]{64}$/.test(readApproval.workbookSha256) ||
+			readApproval.includeVba !== includeVba ||
+			(readApproval.format !== 'markdown' && readApproval.format !== 'json')
+		)) {
+			throw new Error('La cible ou le mode de lecture a changé depuis la confirmation.');
 		}
 		const paths = await this.getContextPaths(canonicalUri, options.requestedByTool && !includeVba);
-		const exportKey = `${paths.outputDirectory}|${includeVba ? 'vba' : 'data'}`.toLocaleLowerCase(
-			'en-US'
-		);
-		let runningExport = this.runningExports.get(exportKey);
-		if (!runningExport) {
-			runningExport = (async () => {
+		try {
+			const result = await this.enqueueExport(paths.outputDirectory, async () => {
+				if (options.cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
+				if ((await fs.promises.stat(paths.workbookPath)).size > 512 * 1024 * 1024) {
+					throw new Error('Le classeur dépasse la limite de 512 Mio.');
+				}
+				const workbookSha256 = readApproval?.workbookSha256 ?? await hashFileSha256(paths.workbookPath);
 				const { exportsRoot } = await this.ensureStorage();
 				await ensureOwnedDirectory(paths.outputDirectory, exportsRoot);
 				// Keep this directory stable once VS Code/Copilot indexes it.
 				// The exporter replaces only its managed artifacts in place.
 				await ensureOwnedDirectory(paths.vbaDirectory, paths.outputDirectory);
 				const settings = this.getSettings();
-				await vscode.window.withProgress(
+				const receipt = await vscode.window.withProgress(
 					{
 						location: vscode.ProgressLocation.Notification,
 						title: `Excel AI & VBA : export de ${path.basename(paths.workbookPath)}`,
@@ -1676,10 +1722,11 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 						});
 						try {
 							await options.readApproval?.assertUnchanged();
-							await this.runExporter(
+							return await this.runExporter(
 								paths,
 								settings,
 								includeVba,
+								workbookSha256,
 								linkedCancellation.token
 							);
 						} finally {
@@ -1690,26 +1737,19 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 						}
 					}
 				);
-				await this.validateContextOutputs(paths);
-				return {
-					workbookUri: canonicalUri as vscode.Uri,
-					markdownUri: paths.markdownUri,
-					jsonUri: paths.jsonUri,
-					paths,
-					includeVba
+				const outputs = await this.validateContextOutputs(paths, receipt);
+				const context: ExportContext = {
+					workbookUri: canonicalUri, workbookSha256,
+					markdownUri: paths.markdownUri, jsonUri: paths.jsonUri, paths, includeVba
 				};
-			})();
-			this.runningExports.set(exportKey, runningExport);
-			void runningExport
-				.finally(() => this.runningExports.delete(exportKey))
-				.catch(() => undefined);
-		}
-
-		try {
-			const result = await runningExport;
-			if (!result) {
-				return undefined;
-			}
+				if (readApproval) {
+					// Return only the bytes verified against this process's receipt.
+					// Later exports (including other windows) may overwrite these paths.
+					this.approvedReads.set(context, { approval: readApproval, text: outputs[readApproval.format] });
+				}
+				return context;
+			});
+			if (readApproval) return result;
 			this.lastContext = result;
 			this.contextChangeEmitter.fire();
 			if (options.open) {
@@ -1953,24 +1993,26 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			markerPath,
 			context.paths.vbaDirectory
 		);
-		const marker: DeveloperWorkspaceMarker = {
-			schemaVersion: 1,
-			workbookPath: context.workbookUri.fsPath,
-			workbookSha256: await hashFileSha256(context.workbookUri.fsPath),
-			baseName: context.paths.baseName,
-			outputDirectory: context.paths.outputDirectory,
-			markdownPath: context.paths.markdownPath,
-			jsonPath: context.paths.jsonPath,
-			vbaDirectory: context.paths.vbaDirectory
-		};
-		const serialized = JSON.stringify(marker, null, 2);
-		if (Buffer.byteLength(serialized, 'utf8') > MAX_DEVELOPER_MARKER_BYTES) {
-			throw new Error('Le marqueur du mode Développeur dépasse 64 Kio.');
+		if (await hashFileSha256(context.workbookUri.fsPath) !== context.workbookSha256) {
+			throw new Error('Le classeur a changé depuis son export. Rouvrez le projet.');
 		}
-		await fs.promises.writeFile(markerPath, serialized, {
-			encoding: 'utf8',
-			flag: 'w'
-		});
+		const binding: DeveloperWorkspaceBinding = {
+			id: randomUUID(),
+			workbookPath: context.workbookUri.fsPath,
+			workbookSha256: context.workbookSha256
+		};
+		// The folder is editable by workspace tools. Only VS Code's global
+		// state stores the association with a canonical workbook and version.
+		const key = developerBindingKey(await fs.promises.realpath(context.paths.vbaDirectory));
+		const temporary = `${markerPath}.${binding.id}.tmp`;
+		await fs.promises.writeFile(temporary, JSON.stringify({ schemaVersion: 2, id: binding.id }), { flag: 'wx' });
+		try {
+			await fs.promises.rename(temporary, markerPath);
+		} catch (error) {
+			await fs.promises.unlink(temporary).catch(() => undefined);
+			throw error;
+		}
+		await this.extensionContext.globalState.update(key, binding);
 		return vscode.Uri.file(context.paths.vbaDirectory);
 	}
 
@@ -1991,9 +2033,30 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		);
 	}
 
+	private async readDeveloperBinding(directory: string): Promise<DeveloperWorkspaceBinding> {
+		const markerPath = path.join(directory, DEVELOPER_MARKER_NAME);
+		await assertNoReparsePointChain(markerPath, directory);
+		const stat = await fs.promises.lstat(markerPath);
+		if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_DEVELOPER_MARKER_BYTES) {
+			throw new Error('Marqueur Développeur invalide.');
+		}
+		const marker = JSON.parse(await fs.promises.readFile(markerPath, 'utf8'));
+		const key = developerBindingKey(await fs.promises.realpath(directory));
+		const binding = this.extensionContext.globalState.get<DeveloperWorkspaceBinding>(key);
+		if (
+			marker?.schemaVersion !== 2 || Object.keys(marker).length !== 2 ||
+			!binding || typeof binding.id !== 'string' || binding.id !== marker.id ||
+			typeof binding.workbookPath !== 'string' || !path.isAbsolute(binding.workbookPath) ||
+			typeof binding.workbookSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(binding.workbookSha256)
+		) {
+			throw new Error('Association Développeur absente ou invalide. Rouvrez le projet depuis le classeur.');
+		}
+		return binding;
+	}
+
 	async openDeveloperWorkspaceIfPresent(): Promise<void> {
 		const folders = vscode.workspace.workspaceFolders || [];
-		if (folders.length !== 1 || folders[0].uri.scheme !== 'file') {
+		if (!vscode.workspace.isTrusted || folders.length !== 1 || folders[0].uri.scheme !== 'file' || folders[0].uri.authority) {
 			return;
 		}
 		const workspaceDirectory = folders[0].uri.fsPath;
@@ -2001,88 +2064,60 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		if (!pathIsInside(workspaceDirectory, exportsRoot)) {
 			return;
 		}
-		const markerPath = path.join(workspaceDirectory, DEVELOPER_MARKER_NAME);
 		try {
-			await assertNoReparsePointChain(markerPath, workspaceDirectory);
-			const markerStat = await fs.promises.lstat(markerPath);
+			const binding = await this.readDeveloperBinding(workspaceDirectory);
+			const { workbookPath, workbookSha256 } = binding;
+			assertNotManagedBackupPath(workbookPath);
+			await assertNoReparsePointChain(workbookPath);
+			const workbookUri = await canonicalizeWorkbookUri(vscode.Uri.file(workbookPath));
+			const paths = await this.getContextPaths(workbookUri);
+			await assertOwnedDirectory(paths.outputDirectory, exportsRoot);
+			await assertOwnedDirectory(paths.vbaDirectory, paths.outputDirectory);
 			if (
-				!markerStat.isFile() ||
-				markerStat.isSymbolicLink() ||
-				markerStat.size > MAX_DEVELOPER_MARKER_BYTES
+				workbookUri.fsPath !== workbookPath ||
+				await fs.promises.realpath(paths.vbaDirectory) !== await fs.promises.realpath(workspaceDirectory) ||
+				await hashFileSha256(workbookPath) !== workbookSha256
 			) {
-				return;
+				throw new Error('Le projet ou le classeur a changé. Rouvrez le projet depuis le classeur.');
 			}
-			const parsed = JSON.parse(
-				await fs.promises.readFile(markerPath, 'utf8')
-			) as Partial<DeveloperWorkspaceMarker>;
-			if (
-				parsed.schemaVersion !== 1 ||
-				typeof parsed.workbookPath !== 'string' ||
-				typeof parsed.workbookSha256 !== 'string' ||
-				!/^[0-9a-f]{64}$/.test(parsed.workbookSha256) ||
-				typeof parsed.baseName !== 'string' ||
-				typeof parsed.outputDirectory !== 'string' ||
-				typeof parsed.markdownPath !== 'string' ||
-				typeof parsed.jsonPath !== 'string' ||
-				typeof parsed.vbaDirectory !== 'string'
-			) {
-				throw new Error('Marqueur Développeur invalide.');
-			}
-			if (!sameFile(parsed.vbaDirectory, workspaceDirectory)) {
-				throw new Error('Le marqueur cible un autre dossier VBA.');
-			}
-			await assertOwnedDirectory(parsed.outputDirectory, exportsRoot);
-			await assertOwnedDirectory(
-				parsed.vbaDirectory,
-				parsed.outputDirectory
+			const allow = 'Rétablir cette association';
+			const choice = await vscode.window.showWarningMessage(
+				'Associer ce projet VBA au classeur pour les prochaines modifications ?',
+				{ modal: true, detail: [
+					`Projet VBA : ${JSON.stringify(workspaceDirectory)}`,
+					`Classeur cible : ${JSON.stringify(workbookPath)}`,
+					`SHA-256 : ${workbookSha256}`,
+					'Confirmez uniquement si ce projet et ce classeur correspondent.'
+				].join('\n\n') }, allow
 			);
-			for (const generatedPath of [
-				parsed.markdownPath,
-				parsed.jsonPath
-			]) {
-				if (!pathIsInside(generatedPath, parsed.outputDirectory)) {
-					throw new Error('Le marqueur contient un chemin de sortie inattendu.');
-				}
-				await assertNoReparsePointChain(
-					generatedPath,
-					parsed.outputDirectory
-				);
-				await fs.promises.access(generatedPath, fs.constants.R_OK);
-			}
-			const workbookUri = await canonicalizeWorkbookUri(
-				vscode.Uri.file(parsed.workbookPath)
-			);
-			assertNotManagedBackupPath(workbookUri.fsPath);
+			if (choice !== allow) return;
+			const current = await this.readDeveloperBinding(workspaceDirectory);
+			const currentFolders = vscode.workspace.workspaceFolders || [];
 			if (
-				(await hashFileSha256(workbookUri.fsPath)) !==
-				parsed.workbookSha256
+				!vscode.workspace.isTrusted || currentFolders.length !== 1 ||
+				currentFolders[0].uri.scheme !== 'file' || currentFolders[0].uri.authority ||
+				currentFolders[0].uri.fsPath !== workspaceDirectory ||
+				current.id !== binding.id || current.workbookPath !== workbookPath ||
+				current.workbookSha256 !== workbookSha256 ||
+				(await canonicalizeWorkbookUri(workbookUri)).fsPath !== workbookPath ||
+				await hashFileSha256(workbookPath) !== workbookSha256
 			) {
-				throw new Error(
-					'Le classeur a changé depuis la création de la fenêtre Développeur. Rouvrez-la depuis le classeur.'
-				);
+				throw new Error('Le projet ou le classeur a changé pendant la confirmation.');
 			}
+			await this.validateContextOutputs(paths);
 			const context: ExportContext = {
-				workbookUri,
-				markdownUri: vscode.Uri.file(parsed.markdownPath),
-				jsonUri: vscode.Uri.file(parsed.jsonPath),
-				paths: {
-					workbookPath: workbookUri.fsPath,
-					canonicalWorkbookPath: workbookUri.fsPath,
-					baseName: parsed.baseName,
-					outputDirectory: parsed.outputDirectory,
-					markdownPath: parsed.markdownPath,
-					markdownUri: vscode.Uri.file(parsed.markdownPath),
-					jsonPath: parsed.jsonPath,
-					jsonUri: vscode.Uri.file(parsed.jsonPath),
-					vbaDirectory: parsed.vbaDirectory,
-					vbaDirectoryUri: vscode.Uri.file(parsed.vbaDirectory)
-				},
-				includeVba: true
+				workbookUri, workbookSha256,
+				markdownUri: paths.markdownUri, jsonUri: paths.jsonUri, paths, includeVba: true
 			};
+			await this.vbaStudioPanel.prepare(context);
+			// Preparation reads the editable modules and establishes a write-back
+			// baseline. Never activate a baseline from a later workbook version.
+			if (await hashFileSha256(workbookPath) !== workbookSha256) {
+				throw new Error('Le classeur a changé pendant la préparation du projet.');
+			}
+			await this.vbaStudioPanel.open(context);
 			this.lastContext = context;
 			this.contextChangeEmitter.fire();
-			await this.vbaStudioPanel.prepare(context);
-			await this.vbaStudioPanel.open(context);
 		} catch (error) {
 			this.outputChannel.appendLine(
 				`[vba developer] ${(error as Error).message}`
@@ -2209,8 +2244,20 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 
 	async readExportedContext(
 		context: ExportContext,
-		format: 'markdown' | 'json'
+		format: 'markdown' | 'json',
+		approval?: ExportOptions['readApproval']
 	): Promise<string> {
+		if (approval) {
+			const snapshot = this.approvedReads.get(context);
+			if (!snapshot || snapshot.approval !== approval || format !== approval.format ||
+				context.workbookSha256 !== approval.workbookSha256 ||
+				context.workbookUri.fsPath !== approval.workbookUri.fsPath || context.includeVba !== approval.includeVba) {
+				throw new Error('Le contexte ne correspond pas à la lecture autorisée.');
+			}
+			this.approvedReads.delete(context);
+			await approval.assertUnchanged();
+			return snapshot.text;
+		}
 		const requestedPath =
 			format === 'json' ? context.paths.jsonPath : context.paths.markdownPath;
 		const { exportsRoot } = await this.ensureStorage();
@@ -2246,6 +2293,9 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			return;
 		}
 		await removeOwnedDirectory(exportsRoot, storageRoot);
+		for (const key of this.extensionContext.globalState.keys()) {
+			if (key.startsWith(DEVELOPER_BINDING_PREFIX)) await this.extensionContext.globalState.update(key, undefined);
+		}
 		this.exportsRoot = await ensureOwnedDirectory(exportsRoot, storageRoot);
 		this.lastContext = undefined;
 		this.contextChangeEmitter.fire();

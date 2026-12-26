@@ -93,6 +93,8 @@ async function load(relative, common = false) {
         if (args.path.endsWith('portableFileSave')) contents = `
           export const createPortableFile = () => { throw new Error('Unexpected portable write'); };
           export const savePortableFile = () => { throw new Error('Unexpected portable write'); };
+          export const saveWindowsFile = () => { throw new Error('Unexpected Windows write'); };
+          export const getWindowsSaveIdentity = async () => 'synthetic';
         `;
         if (args.path.endsWith('ooxmlPackageSignature')) contents = `
           export const OOXML_PACKAGE_SIGNATURE_VERIFICATION_BLOCKED_MESSAGE = 'Unverified signature';

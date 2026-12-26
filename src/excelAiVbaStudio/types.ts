@@ -55,6 +55,7 @@ export interface ExportPaths {
 
 export interface ExportContext {
 	workbookUri: vscode.Uri;
+	workbookSha256: string;
 	markdownUri: vscode.Uri;
 	jsonUri: vscode.Uri;
 	paths: ExportPaths;
@@ -65,7 +66,13 @@ export interface ExportOptions {
 	includeVba?: boolean;
 	open?: boolean;
 	requestedByTool?: boolean;
-	readApproval?: { readonly workbookUri: vscode.Uri; assertUnchanged(): Promise<void> };
+	readApproval?: {
+		readonly workbookUri: vscode.Uri;
+		readonly workbookSha256: string;
+		readonly includeVba: boolean;
+		readonly format: 'markdown' | 'json';
+		assertUnchanged(): Promise<void>;
+	};
 	cancellationToken?: vscode.CancellationToken;
 }
 

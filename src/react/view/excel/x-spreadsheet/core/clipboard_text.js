@@ -3,12 +3,25 @@ import { SPREADSHEET_LIMITS } from '../../spreadsheet_limits';
 
 const MAX_TEXT_CLIPBOARD_CHARACTERS = 4 * 1024 * 1024;
 
+// CSV, TSV and clipboard consumers infer formulas even in quoted fields.
+// Only typed workbook output can opt into writing an executable formula.
+export function typelessCellText(cell) {
+  const text = cell && typeof cell === 'object' ? cell.text : cell;
+  const scalar = cell?.sourceScalar;
+  if (scalar?.kind === 'number' && scalar.text === text && Number.isFinite(scalar.value)) {
+    return String(scalar.value);
+  }
+  if (Number.isFinite(text)) return String(text);
+  const value = String(text ?? '');
+  return /^[\s\p{Cc}\p{Cf}]*[=+\-@]/u.test(value) ? "'" + value : value;
+}
+
 function needsTsvQuoting(text) {
   return /[\t\r\n"]/.test(text);
 }
 
 function escapeTsvField(value) {
-  const text = value == null ? '' : String(value);
+  const text = typelessCellText(value);
   if (!needsTsvQuoting(text)) return text;
   return `"${text.replace(/"/g, '""')}"`;
 }

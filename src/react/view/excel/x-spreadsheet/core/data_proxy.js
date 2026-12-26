@@ -23,6 +23,7 @@ import { expr2xy, xy2expr } from './alphabet';
 import { t } from '../locale/locale';
 import { baseFonts } from './font';
 import { evaluateConditionalFormatting } from './conditional_format';
+import { assertImageAnchor, assertImageSize, SpreadsheetBudget } from '../../spreadsheet_limits';
 
 // private methods
 /*
@@ -655,7 +656,7 @@ export default class DataProxy {
       const row = [];
       for (let ci = sci; ci <= eci; ci += 1) {
         const cell = this.rows.getCell(nri, ci);
-        row.push((cell && cell.text) || '');
+        row.push(cell);
       }
       copyText.push(row);
     }
@@ -975,9 +976,9 @@ export default class DataProxy {
   }
 
   getImageDisplayRect(anchor) {
+    assertImageAnchor(anchor);
     const { scroll, rows, cols, exceptRowSet } = this;
-    const col = anchor.col ?? 0;
-    const row = anchor.row ?? 0;
+    const { col, row } = anchor;
     const ci = Math.floor(col);
     const ri = Math.floor(row);
     const colFrac = col - ci;
@@ -991,18 +992,17 @@ export default class DataProxy {
     if (anchor.width != null && anchor.height != null) {
       width = anchor.width * this.zoomScale;
       height = anchor.height * this.zoomScale;
-    } else if (anchor.brCol != null && anchor.brRow != null) {
+    } else {
       const brCi = Math.floor(anchor.brCol);
       const brRi = Math.floor(anchor.brRow);
       const brColFrac = anchor.brCol - brCi;
       const brRowFrac = anchor.brRow - brRi;
       const right = cols.sumWidth(0, brCi) + brColFrac * cols.getWidth(brCi);
       const bottom = rows.sumHeight(0, brRi, exceptRowSet) + brRowFrac * rows.getHeight(brRi);
-      width = Math.max(right - left, 1);
-      height = Math.max(bottom - top, 1);
-    } else {
-      width = 64;
-      height = 64;
+      width = right - left;
+      height = bottom - top;
+      // Hidden rows or columns can collapse an otherwise valid interval.
+      if (width !== 0 && height !== 0) assertImageSize(width / this.zoomScale, height / this.zoomScale);
     }
 
     let left0 = left - scroll.x;
@@ -1725,6 +1725,7 @@ export default class DataProxy {
   }
 
   setData(d) {
+    new SpreadsheetBudget().images(d.images);
     const shouldSyncCellMerges = Object.prototype.hasOwnProperty.call(d, 'merges');
     Object.keys(d).forEach((property) => {
       if (property === 'merges' || property === 'rows'

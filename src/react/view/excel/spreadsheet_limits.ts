@@ -7,6 +7,7 @@ interface BudgetSheet {
     cols?: { len?: number; [key: string]: unknown };
     styles?: unknown[];
     merges?: string[];
+    images?: Array<{ anchor?: unknown }>;
     validations?: Array<{ refs?: string[] }>;
 }
 
@@ -20,6 +21,9 @@ export const SPREADSHEET_LIMITS = Object.freeze({
     cells: 250_000,
     merges: 10_000,
     mergedCells: 250_000,
+    images: 512,
+    imagePixelsPerSide: 16_384,
+    imageCoordinateSteps: 1_000_000,
     decodedCharacters: 16 * 1024 * 1024,
     stateCharacters: 64 * 1024 * 1024,
     stateNodes: 2_000_000,
@@ -38,6 +42,38 @@ function checkCount(value: number, maximum: number, label: string): void {
 export function assertSpreadsheetDimensions(rows: number, columns: number): void {
     checkCount(rows, SPREADSHEET_LIMITS.rows, 'rows');
     checkCount(columns, SPREADSHEET_LIMITS.columns, 'columns');
+}
+
+export function assertImageSize(width: number, height: number): void {
+    for (const size of [width, height]) {
+        if (!Number.isFinite(size) || size <= 0 || size > SPREADSHEET_LIMITS.imagePixelsPerSide) {
+            spreadsheetLimit('invalid image dimensions');
+        }
+    }
+}
+
+// Coordinates are zero-based, with a possible fractional offset inside a cell.
+// Charge the number of row/column visits made by getImageDisplayRect per redraw.
+export function assertImageAnchor(anchor: unknown): number {
+    if (!anchor || typeof anchor !== 'object' || Array.isArray(anchor)) spreadsheetLimit('invalid image anchor');
+    const { col, row, brCol, brRow, width, height } = anchor as Record<string, number>;
+    function steps(c: number, r: number): number {
+        if (!Number.isFinite(c) || !Number.isFinite(r) || c < 0 || r < 0
+            || c >= SPREADSHEET_LIMITS.columns || r >= SPREADSHEET_LIMITS.rows) {
+            spreadsheetLimit('invalid image position');
+        }
+        return Math.floor(c) + Math.floor(r) + 2;
+    }
+    const origin = steps(col, row);
+    if (brCol !== undefined || brRow !== undefined) {
+        const corner = steps(brCol, brRow);
+        if (brCol <= col || brRow <= row || width !== undefined || height !== undefined) {
+            spreadsheetLimit('invalid image corners');
+        }
+        return origin + corner;
+    }
+    assertImageSize(width, height);
+    return origin;
 }
 
 export function spreadsheetAddress(address: string): { r: number; c: number } {
@@ -69,11 +105,22 @@ export class SpreadsheetBudget {
     private characters = 0;
     private merges = 0;
     private mergedCells = 0;
+    private imageCount = 0;
+    private imageSteps = 0;
     private expandedCells = 0;
     private expandedMetadataCharacters = 0;
     private metadataCosts = new WeakMap<object, number>();
 
     sheet(): void { checkCount(++this.sheets, SPREADSHEET_LIMITS.sheets, 'worksheets'); }
+    image(anchor: unknown): void {
+        checkCount(++this.imageCount, SPREADSHEET_LIMITS.images, 'images');
+        this.imageSteps += assertImageAnchor(anchor);
+        checkCount(this.imageSteps, SPREADSHEET_LIMITS.imageCoordinateSteps, 'image layout work');
+    }
+    images(items: Array<{ anchor?: unknown }> = []): void {
+        if (!Array.isArray(items)) spreadsheetLimit('invalid worksheet images');
+        for (const item of items) this.image(item?.anchor);
+    }
     cell(text = ''): void {
         checkCount(++this.cells, SPREADSHEET_LIMITS.cells, 'cells');
         this.text(text);
@@ -284,6 +331,7 @@ export function assertSpreadsheetState(sheets: unknown[]): void {
         if (!sourceSheet || typeof sourceSheet !== 'object' || Array.isArray(sourceSheet)) spreadsheetLimit('invalid worksheet state');
         const sheet = sourceSheet as BudgetSheet;
         budget.sheet();
+        budget.images(sheet.images);
         const rows = sheet.rows ?? { len: 0 };
         assertSpreadsheetDimensions(rows.len ?? 0, sheet.cols?.len ?? 0);
         for (const column in sheet.cols ?? {}) {

@@ -162,6 +162,11 @@ async function exercise(route, { stale = false, wrongTarget = false, wrongExport
     const studioRequest = JSON.parse(writes.at(-1)[1]);
     assert.deepEqual(studioRequest.allowedCustomActiveXProgIds, ['Workspace.Synthetic.1']);
     assert.deepEqual(studioRequest.operations, manual);
+    context.hashFileSha256 = async () => { throw new Error('Studio approval must carry the expected hash'); };
+    await assert.rejects(instance.designVbaFromTool(workbookUri, manual, token, { ...authorization, viaStudio: true }),
+      error => error === stopAtNative);
+    const approvedStudioRequest = JSON.parse(writes.at(-1)[1]);
+    assert.deepEqual(approvedStudioRequest, studioRequest);
   }
   if (route === 'bootstrap') {
     const args = calls[0][2];
@@ -238,4 +243,4 @@ for (const queueCase of ['normal', 'changed', 'canceled', 'stale-cache']) {
   }
 }
 
-console.log('Tool mutation service boundary checks passed (31 scenarios; native/PowerShell boundaries simulated).');
+console.log('Tool mutation service boundary checks passed (32 scenarios; native/PowerShell boundaries simulated).');

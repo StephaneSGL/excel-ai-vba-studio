@@ -5,6 +5,10 @@ param(
     [string]$WorkbookPath,
 
     [Parameter(Mandatory = $true)]
+    [ValidatePattern('^[0-9a-f]{64}$')]
+    [string]$ExpectedSourceSha256,
+
+    [Parameter(Mandatory = $true)]
     [ValidateNotNullOrEmpty()]
     [string]$OutputPath,
 
@@ -61,6 +65,41 @@ $MaxTotalCells = 50000
 $MaxGeneratedFileBytes = 16MB
 $MaxVbaSourceCharacters = 2000000
 $MaxScalarTextCharacters = 8192
+
+function Get-ExportSha256 {
+    param(
+        [Parameter(Mandatory = $true, ParameterSetName = 'Stream')][IO.Stream]$Stream,
+        [Parameter(Mandatory = $true, ParameterSetName = 'Text')][string]$Text
+    )
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        if ($PSCmdlet.ParameterSetName -eq 'Stream') {
+            $hash = $sha.ComputeHash($Stream)
+        }
+        else {
+            $hash = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))
+        }
+        return [BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant()
+    }
+    finally { $sha.Dispose() }
+}
+
+function Open-VerifiedExportSource {
+    param([string]$Path, [string]$ExpectedSha256)
+    # Keep this handle through Excel.Close. On Windows FileShare.Read denies
+    # concurrent writes and renames, including replacement during Open.
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        if ($stream.Length -gt $MaxSourceBytes -or (Get-ExportSha256 -Stream $stream) -cne $ExpectedSha256) {
+            throw 'The workbook changed before export. Reopen it and confirm the current version.'
+        }
+        return $stream
+    }
+    catch {
+        $stream.Dispose()
+        throw
+    }
+}
 
 function Release-ComObject {
     param(
@@ -2871,6 +2910,7 @@ $warnings = New-Object 'System.Collections.Generic.List[object]'
 $worksheetRecords = New-Object 'System.Collections.Generic.List[object]'
 $truncatedSheets = New-Object 'System.Collections.Generic.List[string]'
 $sourceFullPath = $null
+$sourceGuard = $null
 $storageFullRoot = $null
 $outputFullPath = $null
 $jsonFullPath = $null
@@ -2988,6 +3028,7 @@ try {
     if ($sourceInfo.Length -gt $MaxSourceBytes) {
         throw "Workbook size exceeds the 512 MiB safety limit: $($sourceInfo.Length) bytes."
     }
+    $sourceGuard = Open-VerifiedExportSource $sourceFullPath $ExpectedSourceSha256
     $sourceExtension = [IO.Path]::GetExtension($sourceFullPath).ToLowerInvariant()
     if ($sourceExtension -ceq '.xls') {
         throw (
@@ -3078,9 +3119,13 @@ try {
 
         # UpdateLinks=0, ReadOnly=true. Events, macros and automatic calculation
         # were disabled and verified before this call.
+        Assert-OoxmlOfflineAutomation $sourceFullPath
         Set-ExcelAutomationSafety $excel
         $workbook = $workbooks.Open($sourceFullPath, 0, $true)
         Assert-ExcelAutomationSafety $excel
+        if (-not [string]::Equals([string]$workbook.FullName, $sourceFullPath, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Excel opened a different workbook than the verified source.'
+        }
         if ($null -ne $calculationGuardWorkbook) {
             $calculationGuardWorkbook.Close($false)
             Release-ComObject $calculationGuardWorkbook
@@ -3654,6 +3699,11 @@ try {
     $result = [ordered]@{
         success = $true
         sourcePath = $sourceFullPath
+        sourceSha256 = $ExpectedSourceSha256
+        includeVba = $includeVbaEnabled
+        # Hash the exact in-memory UTF-8 payloads, never a later read of writable files.
+        markdownSha256 = Get-ExportSha256 -Text $markdownText
+        jsonSha256 = Get-ExportSha256 -Text $structuredJson
         outputPath = $outputFullPath
         jsonOutputPath = $jsonFullPath
         vbaOutputDirectory = $vbaData.artifactDirectory
@@ -3697,6 +3747,9 @@ catch {
         column = $_.InvocationInfo.OffsetInLine
         scriptStackTrace = $_.ScriptStackTrace
     }
+}
+finally {
+    if ($null -ne $sourceGuard) { $sourceGuard.Dispose() }
 }
 
 [Console]::Out.WriteLine(($result | ConvertTo-Json -Compress -Depth 10))

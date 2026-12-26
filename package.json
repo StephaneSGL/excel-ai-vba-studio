@@ -81,13 +81,13 @@
         "command": "excelAiVbaStudio.exportWorkbook",
         "title": "Excel AI & VBA Studio : Exporter le contexte du classeur",
         "icon": "$(sparkle-filled)",
-        "enablement": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm' || resourceExtname == '.xls' || resourceExtname == '.xlsb' || resourceExtname == '.csv' || resourceExtname == '.tsv')"
+        "enablement": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm')"
       },
       {
         "command": "excelAiVbaStudio.copyWorkbookContext",
         "title": "Excel AI & VBA Studio : Exporter et copier le contexte",
         "icon": "$(copy)",
-        "enablement": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm' || resourceExtname == '.xls' || resourceExtname == '.xlsb' || resourceExtname == '.csv' || resourceExtname == '.tsv')"
+        "enablement": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm')"
       },
       {
         "command": "excelAiVbaStudio.openWorkbookContext",
@@ -123,19 +123,19 @@
         "command": "excelAiVbaStudio.openVbaDeveloper",
         "title": "Excel AI & VBA Studio : Ouvrir le studio VBA dans VS Code",
         "icon": "$(code)",
-        "enablement": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm' || resourceExtname == '.xls' || resourceExtname == '.xlsb')"
+        "enablement": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm')"
       },
       {
         "command": "excelAiVbaStudio.openVbaExplorer",
         "title": "Excel AI & VBA Studio : Ouvrir le projet VBA dans VS Code",
         "icon": "$(folder-opened)",
-        "enablement": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm' || resourceExtname == '.xls' || resourceExtname == '.xlsb')"
+        "enablement": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm')"
       },
       {
         "command": "excelAiVbaStudio.askCopilotAboutWorkbook",
         "title": "Excel AI & VBA Studio : Analyser le classeur et le VBA avec Copilot",
         "icon": "$(copilot)",
-        "enablement": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm' || resourceExtname == '.xls' || resourceExtname == '.xlsb')"
+        "enablement": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm')"
       },
       {
         "command": "excelAiVbaStudio.refreshExplorer",
@@ -158,7 +158,7 @@
         "canBeReferencedInPrompt": true,
         "icon": "$(table)",
         "userDescription": "Demande votre accord avant de transmettre au modèle IA les données du classeur et, sur demande, le code VBA.",
-        "modelDescription": "Utilise cet outil pour inspecter un classeur Excel local après accord explicite de la personne qui utilise VS Code. Il produit un contexte Markdown ou JSON borné, sans clé API et sans télémétrie. Le code VBA est inclus uniquement lorsque Microsoft Excel autorise explicitement l’accès programmatique au projet VBA.",
+        "modelDescription": "Utilise cet outil pour inspecter un classeur local XLSX ou XLSM sans connexion externe après accord explicite de la personne qui utilise VS Code. Il produit un contexte Markdown ou JSON borné, sans clé API et sans télémétrie. Le code VBA est inclus uniquement lorsque Microsoft Excel autorise explicitement l’accès programmatique au projet VBA.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -1616,7 +1616,7 @@
       {
         "command": "excelAiVbaStudio.openVbaDeveloper",
         "key": "ctrl+alt+f11",
-        "when": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm' || resourceExtname == '.xls' || resourceExtname == '.xlsb')"
+        "when": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm')"
       }
     ],
     "menus": {
@@ -1651,17 +1651,17 @@
         {
           "command": "excelAiVbaStudio.openVbaExplorer",
           "group": "navigation@1",
-          "when": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm' || resourceExtname == '.xls' || resourceExtname == '.xlsb')"
+          "when": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm')"
         },
         {
           "command": "excelAiVbaStudio.askCopilotAboutWorkbook",
           "group": "navigation@2",
-          "when": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm' || resourceExtname == '.xls' || resourceExtname == '.xlsb')"
+          "when": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm')"
         },
         {
           "command": "excelAiVbaStudio.exportWorkbook",
           "group": "navigation@3",
-          "when": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm' || resourceExtname == '.xls' || resourceExtname == '.xlsb' || resourceExtname == '.csv' || resourceExtname == '.tsv')"
+          "when": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm')"
         },
         {
           "command": "excelAiVbaStudio.openSecurityCenter",
@@ -1673,22 +1673,22 @@
         {
           "command": "excelAiVbaStudio.openVbaExplorer",
           "group": "excelAiVbaStudio@1",
-          "when": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm' || resourceExtname == '.xls' || resourceExtname == '.xlsb')"
+          "when": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm')"
         },
         {
           "command": "excelAiVbaStudio.askCopilotAboutWorkbook",
           "group": "excelAiVbaStudio@2",
-          "when": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm' || resourceExtname == '.xls' || resourceExtname == '.xlsb')"
+          "when": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm')"
         },
         {
           "command": "excelAiVbaStudio.exportWorkbook",
           "group": "excelAiVbaStudio@3",
-          "when": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm' || resourceExtname == '.xls' || resourceExtname == '.xlsb' || resourceExtname == '.csv' || resourceExtname == '.tsv')"
+          "when": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm')"
         },
         {
           "command": "excelAiVbaStudio.copyWorkbookContext",
           "group": "excelAiVbaStudio@4",
-          "when": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm' || resourceExtname == '.xls' || resourceExtname == '.xlsb' || resourceExtname == '.csv' || resourceExtname == '.tsv')"
+          "when": "excelAiVbaStudio.nativeExcel && (resourceExtname == '.xlsx' || resourceExtname == '.xlsm')"
         },
         {
           "command": "excelAiVbaStudio.openSecurityCenter",
@@ -1838,7 +1838,7 @@
     "validate:vba-designer": "node tools/validate-vba-designer.mjs",
     "validate:enterprise-security": "node tools/validate-enterprise-security.mjs",
     "test:package-signatures": "node test/package-signature-lock.mjs",
-    "test:security-remediations": "node test/ooxml-namespace-security-regression.mjs && node test/clipboard-html-security-regression.mjs && node test/run-native-zip-budget-regression.mjs && node test/editor-text-security-regression.mjs && node test/tool-mutation-consent.mjs && node test/workbook-target-save.mjs && node test/tool-mutation-service.mjs && node test/spreadsheet-resource-limits.mjs && node test/spreadsheet-expansion-security.mjs && node test/cfb-resource-limits.mjs && node test/mutation-dispatch-cancellation.mjs && node test/vba-studio-context-security.mjs && node test/webview-host-boundary-regression.mjs && node test/webview-launch-consent.mjs && node test/workbook-resource-roots.mjs",
+    "test:security-remediations": "node test/editor-formula-image-export.mjs && node test/ooxml-namespace-security-regression.mjs && node test/clipboard-html-security-regression.mjs && node test/run-native-zip-budget-regression.mjs && node test/editor-text-security-regression.mjs && node test/tool-mutation-consent.mjs && node test/workbook-target-save.mjs && node test/tool-mutation-service.mjs && node test/spreadsheet-resource-limits.mjs && node test/spreadsheet-expansion-security.mjs && node test/cfb-resource-limits.mjs && node test/mutation-dispatch-cancellation.mjs && node test/vba-studio-context-security.mjs && node test/webview-host-boundary-regression.mjs && node test/webview-launch-consent.mjs && node test/workbook-resource-roots.mjs",
     "test:xlm-preflight": "node test/xlm-automation-preflight.mjs",
     "test:codeql-security": "node test/codeql-http-security-regression.mjs && node test/codeql-ui-core-security-regression.mjs && node test/pretty-data-security-regression.mjs",
     "test:vba-bootstrap": "node test/vba-bootstrap-integration.mjs",
@@ -1861,7 +1861,7 @@
     "release:check": "node tools/release-check.mjs",
     "release:prepare": "node tools/prepare-release.mjs",
     "test:portable": "node test/portable-editor.mjs && node test/portable-file-save.mjs",
-    "test:automation-safety": "node test/excel-automation-safety.mjs",
+    "test:automation-safety": "node test/excel-automation-safety.mjs && node test/workbook-export-consent.mjs",
     "test:extension-host": "node test/run-extension-host.mjs"
   },
   "devDependencies": {

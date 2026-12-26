@@ -13,6 +13,8 @@ The project uses semantic versions. Marketplace Preview status is represented by
 - Bound editor saves to the document and its loaded version. Restricted webview access to extension assets and added confirmation before opening Excel or the VBA editor from a webview.
 - Bounded workbook imports and clipboard processing. Preserved literal cell text, pasted link labels and empty CSV and TSV columns.
 - Protected workbook metadata and Windows origin information during saves and conversion. Limited AI control creation to supported built-in MSForms classes.
+- Made VBA source file saves local to the editor. Workbook updates require explicit confirmation. Added checks for external data before hidden Excel opens a workbook.
+- Protected Windows file identity during saves and limited formula preview, image layout and plain-text exports.
 - Added regression checks for workbook identity, cancellation, Office signatures and the installed extension.
 
 ## [0.6.0] - 2026-08-02

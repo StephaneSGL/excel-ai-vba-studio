@@ -35,7 +35,11 @@ const service = {
     reads.push({ workbookUri, options });
     return { workbookUri, includeVba: wrongResult ? !options.includeVba : options.includeVba };
   },
-  async readExportedContext(result, format) {
+  async readExportedContext(result, format, approval) {
+    assert.ok(approval, 'AI reads must use the single-use verified output');
+    assert.equal(approval, reads.at(-1).options.readApproval);
+    assert.equal(approval.format, format);
+    assert.equal(approval.includeVba, result.includeVba);
     await duringRead?.();
     return format === 'json' ? '{"data":"approved"}' : 'approved';
   },

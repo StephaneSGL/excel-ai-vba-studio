@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -6,13 +7,16 @@ import ts from 'typescript';
 
 // Exercise the actual panel implementation with synthetic editor/native boundaries.
 // No workbook, VBA, personal data or filesystem write is executed by these mocks.
-const source = await readFile(new URL('../src/excelAiVbaStudio/vbaStudioPanel.ts', import.meta.url), 'utf8');
+const source = (await Promise.all(['webviewLaunch', 'vbaStudioPanel'].map(name =>
+  readFile(new URL(`../src/excelAiVbaStudio/${name}.ts`, import.meta.url), 'utf8')))).join('\n');
+const workbookSha256 = createHash('sha256').update('synthetic workbook').digest('hex');
 const ast = ts.createSourceFile('vbaStudioPanel.ts', source, ts.ScriptTarget.Latest, true);
 const code = ts.transpileModule(ast.statements.filter(node => !ts.isImportDeclaration(node))
   .map(node => node.getText(ast)).join('\n'), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText;
 const contextFor = name => ({
+  workbookSha256,
   workbookUri: { fsPath: `/synthetic/${name}.xlsm`, scheme: 'file' },
   paths: { vbaDirectory: `/synthetic/${name}/vba`, outputDirectory: `/synthetic/${name}` },
 });
@@ -29,7 +33,8 @@ const sampleProject = {
 
 async function harness() {
   const nativeCalls = [], edits = [], writes = [], messages = [], logs = [];
-  const hooks = {};
+  const hooks = { now: Date.now() };
+  const prompts = [], hostCalls = [];
   const invokeHook = async name => { if (hooks[name]) await hooks[name](); };
   const document = {
     uri: { fsPath: `${A.paths.vbaDirectory}/Module1.bas`, scheme: 'file' },
@@ -49,30 +54,39 @@ async function harness() {
     WorkspaceEdit: class { replace(...args) { edits.push(args); } },
     Range: class {},
     workspace: {
+      isTrusted: true,
       onDidChangeTextDocument: () => ({ dispose() {} }),
-      onDidSaveTextDocument: () => ({ dispose() {} }),
+      onDidSaveTextDocument: fn => { hooks.documentSaved = fn; return { dispose() {} }; },
       openTextDocument: async () => { await invokeHook('open'); return document; },
       applyEdit: async () => { await invokeHook('edit'); return true; },
       getConfiguration: (_name, uri) => ({ get: () => { hooks.configUri = uri; return []; } }),
     },
+    commands: { executeCommand: async (...args) => { hostCalls.push(args); } },
     window: {
-      showWarningMessage: async (_text, _options, choice) => { await invokeHook('warning'); return choice; },
+      showWarningMessage: async (title, options, choice) => {
+        prompts.push({ title, options, choice });
+        await invokeHook('warning');
+        return hooks.answer ? hooks.answer(choice) : choice;
+      },
+      showErrorMessage: async message => { logs.push(message); },
       showInputBox: async options => { await invokeHook('input'); return options.value || 'Example'; },
       showQuickPick: async choices => { await invokeHook('pick'); return choices[0]; },
-      showTextDocument: async () => {},
+      showTextDocument: async doc => { hostCalls.push(['showTextDocument', doc]); },
     },
   };
   const sandbox = vm.createContext({
-    exports: {}, path, vscode, Buffer,
+    exports: {}, path, vscode, Buffer, createHash, Date: { now: () => hooks.now },
+    canonicalizeWorkbookUri: async uri => hooks.target || uri,
+    BUILTIN_MSFORMS_PROG_IDS: { commandButton: 'Forms.CommandButton.1' },
     randomBytes: () => ({ toString: () => 'synthetic-nonce' }),
     errorMessage: error => error.message,
     assertNoReparsePointChain: async () => { await invokeHook('path'); },
     assertOwnedDirectory: async () => {},
     pathIsInside: (file, dir) => file.startsWith(`${dir}/`),
     buildVbaInteractionGraph: () => sampleProject.interactions,
-    fs: { promises: {
+    fs: { createReadStream: () => [Buffer.from(hooks.bytes ?? 'synthetic workbook')], promises: {
       writeFile: async (...args) => { writes.push(args); await invokeHook('write'); },
-      readFile: async () => { await invokeHook('read'); return 'Option Explicit'; },
+      readFile: async file => { await invokeHook('read'); return hooks.localSource ?? writes.find(entry => entry[0] === file)?.[1] ?? 'Option Explicit'; },
     } },
   });
   vm.runInContext(code, sandbox);
@@ -83,18 +97,19 @@ async function harness() {
       applySource: async (...args) => {
         await invokeHook('queued');
         if (args[4]?.isCancellationRequested) throw new Error('queued source canceled');
-        nativeCalls.push(['source', ...args]); await invokeHook('native'); return { changed: true };
+        nativeCalls.push(['source', ...args]); await invokeHook('native'); return { changed: true, workbookSha256: hooks.committedHash ?? workbookSha256 };
       },
     },
     async (...args) => {
       await invokeHook('queued');
       if (args[2]?.isCancellationRequested) throw new Error('queued designer canceled');
-      nativeCalls.push(['designer', ...args]); await invokeHook('native'); return {};
+      nativeCalls.push(['designer', ...args]); await invokeHook('native'); return { workbookSha256: hooks.committedHash ?? workbookSha256 };
     },
     async () => {},
   );
   panel.panel = {
-    reveal() {}, dispose() {},
+    reveal() {}, dispose() {}, active: true, visible: true,
+    onDidChangeViewState: fn => { hooks.view = fn; return { dispose() {} }; },
     webview: { postMessage: async message => { messages.push(message); await invokeHook('status'); return true; } },
   };
   panel.postProject = async () => {};
@@ -106,7 +121,7 @@ async function harness() {
   };
   await switchTo(A);
   const send = message => panel.handleMessage({ generation: panel.contextGeneration, ...message });
-  return { panel, hooks, switchTo, send, nativeCalls, edits, writes, messages, logs, document, sandbox };
+  return { panel, hooks, switchTo, send, prompts, hostCalls, nativeCalls, edits, writes, messages, logs, document, sandbox };
 }
 
 // Legitimate source edits still reach the original workbook.
@@ -140,13 +155,122 @@ const actions = [
   { type: 'setUserFormEvent', formName: 'UserForm1', objectName: 'Button1', eventName: 'Click',
     procedureSource: 'Private Sub Button1_Click()\nEnd Sub', replaceExisting: true },
 ];
+const studioHostActions = [
+  { type: 'openFile', file: 'Module1.bas' }, { type: 'askCopilot' },
+];
 let scenarios = 2;
+for (const action of [...actions, ...studioHostActions, { ...actions.at(-1), replaceExisting: false }]) {
+  const test = await harness();
+  test.hooks.answer = () => undefined;
+  await test.send({ ...action, confirmed: true, trusted: true });
+  assert.equal(test.nativeCalls.length + test.hostCalls.length + test.writes.length + test.edits.length, 0,
+    `${action.type}: no local edits or host dispatch without confirmation`);
+  assert.equal(test.prompts.length, 1, action.type);
+  assert.equal(test.prompts[0].options.modal, true);
+  assert.ok(test.prompts[0].options.detail.includes(A.workbookUri.fsPath));
+  scenarios++;
+}
+
+for (const action of studioHostActions) {
+  const test = await harness();
+  await test.send(action);
+  assert.equal(test.hostCalls.length, 1, action.type);
+  assert.equal(test.prompts.length, 1);
+  scenarios++;
+}
+
+for (const action of [actions[0], actions[5], actions[7], actions[9]]) {
+  for (const reason of ['inactive', 'untrusted', 'retarget', 'changed', 'hidden', 'refocus', 'expired', 'replay', 'revoked']) {
+    const test = await harness();
+    const view = test.panel.panel;
+    if (reason === 'inactive') view.active = false;
+    if (reason === 'untrusted') test.sandbox.vscode.workspace.isTrusted = false;
+    test.hooks.warning = () => {
+      if (reason === 'revoked') test.sandbox.vscode.workspace.isTrusted = false;
+      if (reason === 'changed') test.hooks.bytes = 'another workbook';
+      if (reason === 'retarget') test.hooks.target = B.workbookUri;
+      if (reason === 'hidden') view.visible = false;
+      if (reason === 'refocus') { view.active = false; test.hooks.view(); view.active = true; }
+      if (reason === 'expired') test.hooks.now += 600_000;
+    };
+    if (reason === 'replay') {
+      test.hooks.answer = () => undefined;
+      await test.send(action);
+      test.hooks.now += 60_000;
+      test.hooks.answer = () => test.prompts[0].choice;
+    }
+    await test.send(action);
+    assert.equal(test.nativeCalls.length + test.writes.length + test.edits.length, 0, `${action.type}: ${reason}`);
+    assert.equal(test.prompts.length, ['inactive', 'untrusted'].includes(reason) ? 0 : reason === 'replay' ? 2 : 1);
+    scenarios++;
+  }
+}
+
+for (const action of [actions[0], actions[5], actions[7]]) {
+  const stale = await harness();
+  stale.hooks.bytes = 'edited since the last Studio export';
+  await stale.send(action);
+  assert.equal(stale.prompts.length + stale.nativeCalls.length + stale.writes.length + stale.edits.length, 0,
+    'an out-of-date Studio must not offer approval for a different workbook state');
+  const current = await harness();
+  current.hooks.committedHash = createHash('sha256').update('updated by Studio').digest('hex');
+  current.hooks.native = () => { current.hooks.bytes = 'updated by Studio'; };
+  await current.send(action);
+  current.hooks.now += 60_000;
+  await current.send(actions[0]);
+  assert.equal(current.nativeCalls.length, 2, 'successful transactions renew the Studio baseline');
+  assert.equal(current.nativeCalls[1][4], current.hooks.committedHash);
+  assert.equal(current.prompts.length, 2);
+  scenarios += 2;
+}
+
+{
+  const test = await harness();
+  test.hooks.prepare = () => { test.hooks.localSource = 'changed after approval'; };
+  await test.send(actions[5]);
+  assert.equal(test.writes.length, 1);
+  assert.equal(test.nativeCalls.length, 0, 'a substituted local template must never enter the workbook');
+  scenarios++;
+}
+
+for (const [actionIndex, stage] of [[0, 'save'], [5, 'prepare'], [7, 'status']]) {
+  const test = await harness();
+  test.hooks[stage] = () => { test.hooks.bytes = 'different workbook before native dispatch'; };
+  await test.send(actions[actionIndex]);
+  assert.equal(test.nativeCalls.length, 0, 'recheck the snapshot immediately before dispatch');
+  scenarios++;
+}
+
+for (const action of [actions[0], actions[7]]) {
+  const test = await harness();
+  test.hooks.queued = () => { test.panel.panel.active = false; test.hooks.view(); };
+  await test.send(action);
+  assert.equal(test.nativeCalls.length, 0, 'queued native work must observe loss of panel focus');
+  scenarios++;
+}
+
+{
+  const test = await harness();
+  const control = { ...actions[7].control };
+  test.hooks.warning = () => { control.name = 'Replacement'; };
+  await test.send({ ...actions[7], control });
+  const approved = test.nativeCalls[0][2];
+  assert.equal(approved[0].control.name, 'Button1');
+  assert.ok(Object.isFrozen(approved) && Object.isFrozen(approved[0].control));
+  assert.match(test.prompts[0].options.detail, /Forms\.CommandButton\.1/);
+  scenarios++;
+}
+
 for (const action of actions) {
   const test = await harness();
   await test.send(action);
   assert.equal(test.nativeCalls.length, 1, `${action.type}/${action.kind || ''}: ordinary action remains available`);
   const target = test.nativeCalls[0][0] === 'source' ? test.nativeCalls[0][1].workbookUri : test.nativeCalls[0][1];
   assert.equal(target, A.workbookUri);
+  const [route, , , , approval] = test.nativeCalls[0];
+  assert.equal(route === 'source' ? approval : approval.workbookSha256, workbookSha256);
+  assert.equal(test.prompts.length, 1);
+  assert.ok(test.prompts[0].options.detail.includes(workbookSha256));
   scenarios++;
 }
 
@@ -284,22 +408,14 @@ for (const action of [actions[0], actions[1]]) {
   scenarios++;
 }
 
-// Auto-save captures exactly the saved source; asynchronous preparation cannot inject newer unsaved text.
-{
+// Saving workspace copies, including new files, never supplies workbook consent.
+for (const file of ['Module1.bas', 'Other.bas', 'Other.cls', 'UserForm1.frm']) {
   const test = await harness();
-  test.panel.componentFiles.clear();
-  test.hooks.prepare = () => { test.document.getText = () => "' unsaved replacement"; };
-  await test.panel.handleExternalDocumentSave(test.document);
-  assert.equal(test.nativeCalls.length, 0);
-  scenarios++;
-}
-
-// Windows case aliases must not bypass suppression of the panel's own save event.
-{
-  const test = await harness();
-  test.panel.savingFiles.add(test.panel.sourceKey(test.document.uri.fsPath.toUpperCase()));
-  await test.panel.handleExternalDocumentSave(test.document);
-  assert.equal(test.nativeCalls.length, 0);
+  test.document.uri.fsPath = `${A.paths.vbaDirectory}/${file}`;
+  await test.hooks.documentSaved?.(test.document);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(test.nativeCalls.length, 0, 'an ordinary editor save stays local');
+  assert.equal(test.prompts.length, 0);
   scenarios++;
 }
 
