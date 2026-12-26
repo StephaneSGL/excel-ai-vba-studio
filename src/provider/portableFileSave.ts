@@ -165,6 +165,7 @@ export async function createPortableFile(
     const staging = await fs.mkdtemp(join(parent, '.excel-ai-save-'));
     const stagePath = join(staging, 'workbook');
     try {
+        // A new copy starts private on POSIX. Only in-place saves retain source permissions.
         await writeExclusive(stagePath, bytes, 0o600);
         if (process.platform === 'win32' && !sameLocalPath(await localParent(fullPath), parent)) {
             throw new Error('Save destination changed.');
@@ -173,13 +174,19 @@ export async function createPortableFile(
         // link(2) installs the complete file atomically and fails if the target exists.
         // Unlike rename, this can never clobber a destination created during Save As.
         assertCurrent?.();
-        await fs.link(stagePath, destination);
+        await fs.link(stagePath, destination).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === 'EEXIST') {
+                throw new Error('The destination already exists. Choose a new name to preserve that file.');
+            }
+            if (['ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'ENOSYS', 'EXDEV'].includes(error.code ?? '')) {
+                throw new Error(
+                    `Cannot create this file safely (${error.code}). Choose a writable local folder that allows hard links.`,
+                    { cause: error },
+                );
+            }
+            throw error;
+        });
         return hash(bytes);
-    } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-            throw new Error('The destination already exists. Choose a new name to preserve that file.');
-        }
-        throw error;
     } finally {
         await fs.rm(staging, { recursive: true, force: true });
     }

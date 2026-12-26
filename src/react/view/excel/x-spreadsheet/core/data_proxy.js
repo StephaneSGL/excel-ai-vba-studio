@@ -715,40 +715,35 @@ export default class DataProxy {
     return true;
   }
 
-  pasteFromSystemClipboard(resetSheet, eventTrigger) {
+  pasteFromSystemClipboard(resetSheet, eventTrigger, reject = () => {}) {
     const { selector } = this;
-    navigator.clipboard.readText().then((content) => {
-      const contentToPaste = this.parseClipboardContent(content);
-      let startRow = selector.ri;
-      contentToPaste.forEach((row) => {
-        let startColumn = selector.ci;
-        row.forEach((cellContent) => {
-          this.setCellText(startRow, startColumn, cellContent, 'input');
-          startColumn += 1;
-        });
-        startRow += 1;
-      });
-      this.revalidateAll();
+    return navigator.clipboard.readText().then((content) => {
+      const result = this.pasteFromText(content, selector.ri, selector.ci);
+      if (result === 'rejected') return reject();
       resetSheet();
       eventTrigger(this.rows.getData());
+      return result;
     });
   }
 
-  parseClipboardContent(clipboardContent) {
-    return parseTsvRows(clipboardContent);
+  parseClipboardContent(clipboardContent, sri, sci) {
+    return parseTsvRows(clipboardContent, sri, sci);
   }
 
-  pasteFromText(txt) {
-    const lines = this.parseClipboardContent(txt);
-
-    if (lines.length) {
-      const { rows, selector } = this;
-
-      this.changeData(() => {
-        rows.paste(lines, selector.range, (r) => getDataRowIndex(this, r));
-        this.revalidateAll();
+  pasteFromText(txt, sri = this.selector.range.sri, sci = this.selector.range.sci) {
+    const lines = this.parseClipboardContent(txt, sri, sci);
+    if (!lines) return 'rejected';
+    if (!lines.length) return 'empty';
+    this.changeData(() => {
+      lines.forEach((row, i) => {
+        const ri = getDataRowIndex(this, sri + i);
+        row.forEach((value, j) => {
+          if (this.canEditCell(sri + i, sci + j)) this.rows.setCellText(ri, sci + j, value);
+        });
       });
-    }
+      this.revalidateAll();
+    });
+    return 'pasted';
   }
 
   pasteFromHtml(html) {

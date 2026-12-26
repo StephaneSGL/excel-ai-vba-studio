@@ -538,6 +538,14 @@ function cut() {
 function paste(what, evt) {
   const { data } = this;
   if (data.settings.mode === 'read') return;
+  const reject = () => xtoast('Tip', t('error.pasteTooLarge'));
+  const pasteText = () => {
+    if (data.pasteFromText(evt.clipboardData.getData('text/plain')) === 'rejected') {
+      reject();
+      return;
+    }
+    sheetReset.call(this);
+  };
   if (data.clipboard.isClear()) {
     if (evt) {
       const html = what === 'all' ? evt.clipboardData.getData('text/html') : '';
@@ -548,20 +556,18 @@ function paste(what, evt) {
           return;
         }
         if (htmlResult === 'rejected') {
-          xtoast('Tip', t('error.pasteTooLarge'));
+          reject();
           return;
         }
       }
-      const cdata = evt.clipboardData.getData('text/plain');
-      this.data.pasteFromText(cdata);
-      sheetReset.call(this);
+      pasteText();
       return;
     }
     const resetSheet = () => sheetReset.call(this);
     const eventTrigger = (rows) => {
       this.trigger('pasted-clipboard', rows);
     };
-    data.pasteFromSystemClipboard(resetSheet, eventTrigger);
+    data.pasteFromSystemClipboard(resetSheet, eventTrigger, reject);
   } else if (data.paste(what, msg => xtoast('Tip', msg))) {
     sheetReset.call(this);
   } else if (evt) {
@@ -573,13 +579,11 @@ function paste(what, evt) {
         return;
       }
       if (htmlResult === 'rejected') {
-        xtoast('Tip', t('error.pasteTooLarge'));
+        reject();
         return;
       }
     }
-    const cdata = evt.clipboardData.getData('text/plain');
-    this.data.pasteFromText(cdata);
-    sheetReset.call(this);
+    pasteText();
   }
 }
 

@@ -989,6 +989,43 @@ function isPortablePartName(partName: string): boolean {
     return /^\/(?:\[content_types\]\.xml|_rels\/\.rels|docprops\/(?:app|core)\.xml|xl\/(?:workbook|styles|sharedstrings|calcchain)\.xml|xl\/theme\/theme\d+\.xml|xl\/worksheets\/sheet\d+\.xml|xl\/_rels\/workbook\.xml\.rels|xl\/worksheets\/_rels\/sheet\d+\.xml\.rels)$/i.test(partName);
 }
 
+const PORTABLE_WORKSHEET_CHILDREN = new Set([
+    'dimension', 'sheetViews', 'sheetFormatPr', 'cols', 'sheetData', 'sheetProtection',
+    'autoFilter', 'mergeCells', 'conditionalFormatting', 'dataValidations', 'hyperlinks',
+    'printOptions', 'pageMargins', 'pageSetup',
+]);
+
+// The grid reconstructs frozen panes, but doesn't serialize other display
+// preferences. Accept explicit defaults and require preservation for the rest.
+function isDefaultSheetViewAttribute(name: string, value: string): boolean {
+    switch (name) {
+        case 'workbookViewId': return value === '0';
+        case 'view': return value === 'normal';
+        case 'topLeftCell': return value === 'A1';
+        case 'zoomScale': case 'zoomScaleNormal': return value === '100';
+        case 'showGridLines': case 'showRowColHeaders': case 'showZeros':
+        case 'showRuler': case 'showOutlineSymbols': case 'defaultGridColor':
+        case 'showWhiteSpace':
+            return value === '1' || value === 'true';
+        case 'rightToLeft': case 'showFormulas': case 'tabSelected': case 'windowProtection':
+            return value === '0' || value === 'false';
+        default: return false;
+    }
+}
+
+function isDefaultSheetFormatAttribute(name: string, value: string): boolean {
+    switch (name) {
+        case 'defaultRowHeight': return Number(value) === 15;
+        case 'baseColWidth': return Number(value) === 8;
+        case 'outlineLevelRow': case 'outlineLevelCol': return value === '0';
+        case 'customHeight': case 'zeroHeight': case 'thickTop': case 'thickBottom':
+            return value === '0' || value === 'false';
+        // Font metrics are recalculated by Excel.
+        case 'x14ac:dyDescent': return true;
+        default: return false;
+    }
+}
+
 /** Inspect XML tokens without constructing a DOM or expanding entities. */
 function portableXmlPreservationIssue(xml: string, workbook: boolean): string | undefined {
     const blockedElements = new Set([
@@ -996,13 +1033,14 @@ function portableXmlPreservationIssue(xml: string, workbook: boolean): string | 
         'customWorkbookView', 'customSheetView', 'workbookProtection', 'fileSharing',
         'oleObject', 'control', 'drawing', 'legacyDrawing', 'legacyDrawingHF',
         'tablePart', 'pivotTablePart', 'webPublishItem', 'smartTag', 'customProperty',
-        'cellWatch', 'scenario', 'sheetCalcPr', 'sheetPr', 'headerFooter',
+        'cellWatch', 'scenario', 'sheetCalcPr', 'sheetPr', 'headerFooter', 'pivotSelection',
         'r', 'rPh', 'phoneticPr', 'rowBreaks', 'colBreaks', 'filterColumn', 'sortState',
     ]);
     let cursor = 0;
     let count = 0;
     const stack: string[] = [];
     let roots = 0;
+    let sheetViews = 0;
     while (cursor < xml.length) {
         const open = xml.indexOf('<', cursor);
         if (open < 0) break;
@@ -1041,6 +1079,12 @@ function portableXmlPreservationIssue(xml: string, workbook: boolean): string | 
         if (!name) return 'Malformed XML name';
         const localName = splitQualifiedName(name[1]).localName;
         if (blockedElements.has(localName)) return `Requires native preservation: ${localName}`;
+        if (stack.length === 1 && splitQualifiedName(stack[0]).localName === 'worksheet'
+            && !PORTABLE_WORKSHEET_CHILDREN.has(localName)) {
+            return `Requires native preservation: worksheet.${localName}`;
+        }
+        if (localName === 'sheetView' && ++sheetViews > 1) return 'Multiple sheet views require native preservation';
+        let frozenPane = false;
         const selfClosing = /\/\s*$/.test(token);
         const attributes = selfClosing ? token.replace(/\/\s*$/, '') : token;
         const pattern = /\s+([A-Za-z_][A-Za-z0-9_.:-]*)\s*=\s*(["'])([\s\S]*?)\2/y;
@@ -1058,6 +1102,13 @@ function portableXmlPreservationIssue(xml: string, workbook: boolean): string | 
             seen.add(match[1]);
             const attribute = splitQualifiedName(match[1]).localName;
             const value = decodeXmlAttribute(match[3]);
+            if (localName === 'sheetView' && !isDefaultSheetViewAttribute(match[1], value)) {
+                return `Requires native preservation: sheetView.${attribute}`;
+            }
+            if (localName === 'sheetFormatPr' && !isDefaultSheetFormatAttribute(match[1], value)) {
+                return `Requires native preservation: sheetFormatPr.${attribute}`;
+            }
+            if (localName === 'pane' && match[1] === 'state') frozenPane = value === 'frozen';
             if (workbook && localName === 'workbookPr' && attribute === 'date1904' && !['0', 'false'].includes(value)) {
                 return 'The 1904 date system requires native preservation';
             }
@@ -1072,6 +1123,7 @@ function portableXmlPreservationIssue(xml: string, workbook: boolean): string | 
             }
             if (localName === 'c' && ['cm', 'vm'].includes(attribute)) return 'Rich cell metadata requires native preservation';
         }
+        if (localName === 'pane' && !frozenPane) return 'Split panes require native preservation';
         if (stack.length === 0 && ++roots !== 1) return 'Multiple XML roots';
         if (!selfClosing) {
             if (stack.length >= 128) return 'XML nesting inspection limit exceeded';
