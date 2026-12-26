@@ -110,6 +110,15 @@ try {
   }
   assert.equal(reloaded.worksheets[0].getCell('B2').value, 'edited');
   assert.equal(reloaded.worksheets[0].getCell('B2').font.bold, true);
+  const formatted = await writer.buildExcelWorkbookBuffer([{
+    name: 'Cells & formats', rows: { len: 1, 0: { cells: { 0: { text: '12', style: 0 } } } },
+    cols: { len: 1 }, merges: [], styles: [{
+      font: { name: 'Arial', size: 12, bold: true, italic: true },
+      underline: true, strike: true, textwrap: true, color: '#337799', bgcolor: '#ddbb22',
+      align: 'center', valign: 'middle', format: 'number', border: { left: ['thin', '#111111'] },
+    }],
+  }]);
+  assert.equal(await issue(formatted), undefined, 'ordinary grid formatting must remain editable');
 
   for (const extension of ['xlsx', 'xlsm', 'xls', 'ods', 'csv', 'tsv']) {
     const spreadsheet = { getData: () => loaded.sheets };
@@ -147,6 +156,54 @@ try {
     return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
   };
   const opaque = await mutate('xl/charts/chart1.xml', '<chart/>');
+  const workbookRels = 'xl/_rels/workbook.xml.rels';
+  const orphanZip = await JSZip.loadAsync(simple);
+  const worksheetPath = 'xl/worksheets/sheet1.xml';
+  orphanZip.file('xl/worksheets/sheet2.xml', await orphanZip.file(worksheetPath).async('string'));
+  orphanZip.file('[Content_Types].xml', (await orphanZip.file('[Content_Types].xml').async('string'))
+    .replace('</Types>', '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'));
+  const orphan = await orphanZip.generateAsync({ type: 'uint8array' });
+  assert.ok(await issue(orphan), 'unreferenced worksheet must be protected even with matching content type');
+  const linked = new ExcelJS.Workbook();
+  linked.addWorksheet('First').getCell('A1').value = { text: 'Example', hyperlink: 'https://example.com' };
+  linked.addWorksheet('Second').getCell('B2').value = 42;
+  assert.equal(await issue(await linked.xlsx.writeBuffer()), undefined, 'legitimate worksheets and hyperlink remain editable');
+  for (const [label, part, edit] of [
+    ['missing office document', '_rels/.rels', xml => xml.replace('xl/workbook.xml', 'xl/missing.xml')],
+    ['missing target', workbookRels, xml => xml.replace('sheet1.xml', 'sheet3.xml')],
+    ['relative traversal', workbookRels, xml => xml.replace('worksheets/sheet1.xml', '../xl/worksheets/sheet1.xml')],
+    ['wrong role', workbookRels, xml => xml.replace('relationships/worksheet"', 'relationships/styles"')],
+    ['duplicate target', workbookRels, xml => xml.replace('</Relationships>', '<Relationship Id="other" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>')],
+    ['mismatched type', '[Content_Types].xml', xml => xml.replace('spreadsheetml.worksheet+xml', 'spreadsheetml.styles+xml')],
+    ['unknown worksheet ID', 'xl/workbook.xml', xml => xml.replace(/r:id="[^"]+"/, 'r:id="missing"')],
+    ['missing worksheet ID', 'xl/workbook.xml', xml => xml.replace(/ r:id="[^"]+"/, '')],
+    ['orphan hyperlink', worksheetPath, xml => xml.replace('</worksheet>', '<hyperlinks><hyperlink ref="A1" r:id="missing"/></hyperlinks></worksheet>')],
+    ['password-protected sheet', worksheetPath, xml => xml.replace('</sheetData>', '</sheetData><sheetProtection password="ABCD" sheet="1"/>')],
+    ['custom theme color', 'xl/theme/theme1.xml', xml => xml.replace('4F81BD', 'ABCDEF')],
+    ['company', 'docProps/app.xml', xml => xml.replace('<Company>', '<Company>Example')],
+    ['title', 'docProps/core.xml', xml => xml.replace('<dc:title>', '<dc:title>Example')],
+    ['unknown property', 'docProps/app.xml', xml => xml.replace('</Properties>', '<futureProperty/></Properties>')],
+    ['custom named style', 'xl/styles.xml', xml => xml.replace('name="Normal"', 'name="Custom"')],
+    ['rotated alignment', 'xl/styles.xml', xml => xml.replace('xfId="0"/>', 'xfId="0"><alignment textRotation="90"/></xf>')],
+  ]) {
+    const changed = await mutate(part, xml => {
+      const after = edit(xml);
+      assert.notEqual(after, xml, `fixture must exercise ${label}`);
+      return after;
+    });
+    assert.ok(await issue(changed), label);
+  }
+  const calc = await JSZip.loadAsync(simple);
+  calc.file('xl/calcChain.xml', '<calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><c r="B1" i="1"/></calcChain>');
+  calc.file('[Content_Types].xml', (await calc.file('[Content_Types].xml').async('string')).replace('</Types>',
+    '<Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/></Types>'));
+  calc.file(workbookRels, (await calc.file(workbookRels).async('string')).replace('</Relationships>',
+    '<Relationship Id="chain" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/></Relationships>'));
+  assert.ok(await issue(await calc.generateAsync({ type: 'uint8array' })), 'unmodeled calculation chain');
+  for (const part of ['xl/styles.xml', 'xl/theme/theme1.xml', 'docProps/core.xml', 'docProps/app.xml']) {
+    const extended = await mutate(part, xml => xml.replace(/<\/[^>]+>\s*$/, '<extLst><ext uri="future"/></extLst>$&'));
+    assert.ok(await issue(extended), `${part} extensions must be protected`);
+  }
   const withView = async view => {
     const book = new ExcelJS.Workbook();
     const worksheet = book.addWorksheet('View');
@@ -242,7 +299,7 @@ try {
     await assert.rejects(respond(valid, 'save', Array.from(roundtrip)), /changed on disk/);
     assert.deepEqual(await readFile(valid.file), Buffer.from(blank));
 
-    for (const [filename, bytes] of [['gridlines.xlsx', noGrid], ['opaque.xlsx', opaque], ['rich.xlsx', richBytes], ['printed.xlsx', printedBytes], ['macros.xlsm', simple], ['legacy.xls', Buffer.from('synthetic legacy')]]) {
+    for (const [filename, bytes] of [['orphan.xlsx', orphan], ['gridlines.xlsx', noGrid], ['opaque.xlsx', opaque], ['rich.xlsx', richBytes], ['printed.xlsx', printedBytes], ['macros.xlsm', simple], ['legacy.xls', Buffer.from('synthetic legacy')]]) {
       const restricted = await open(filename, bytes);
       assert.equal(restricted.payload.readOnly, true, filename);
       assert.equal(restricted.payload.readOnlyReason, 'portable-preservation', filename);

@@ -6,7 +6,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { assertOoxmlPackageUnsignedForMutation } from '../common/ooxmlPackageSignature';
 import type { NativeExcelEditOperation } from '../common/nativeExcelEdits';
-import { applyNativeExcelEdits } from '../provider/nativeExcelBridge';
+import { applyNativeExcelEdits, assertSafeZoneIdentifierForNativeAutomation } from '../provider/nativeExcelBridge';
 import {
 	assertNoReparsePointChain,
 	assertNotManagedBackupPath,
@@ -580,7 +580,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			schemaVersion: 2,
 			workbookPath: canonicalUri.fsPath,
 			expectedWorkbookSha256,
-			allowedCustomActiveXProgIds: allowedCustomActiveXProgIds(canonicalUri),
+			// Only manual Studio actions may use third-party classes.
+			allowedCustomActiveXProgIds: authorization ? [] : allowedCustomActiveXProgIds(canonicalUri),
 			operations
 		});
 		if (
@@ -893,6 +894,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		const scriptPath = this.extensionContext.asAbsolutePath(
 			path.join('scripts', 'prepare-macro-workbook.ps1')
 		);
+		await assertSafeZoneIdentifierForNativeAutomation(sourcePath, 'require-absent');
 		const result = await this.runPowerShell(
 			scriptPath,
 			[
@@ -1194,10 +1196,10 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			`Classeur source : ${context.workbookUri.fsPath}`,
 			'Ne jamais utiliser un chemin contenant un composant exact .excel-ai-vba-backups : ce dossier contient uniquement des sauvegardes de récupération.',
 			'Pour écrire un module .bas ou une classe .cls, appeler #excelVbaWriteModule. Si le classeur est .xlsx, la première écriture crée une nouvelle copie .xlsm voisine ; utiliser ensuite uniquement le targetWorkbookPath renvoyé.',
-			'Un .frm existant peut recevoir du code via #excelVbaWriteModule. Pour créer un vrai UserForm, ajouter ou repositionner ses contrôles, affecter une procédure événementielle complète, créer un bouton de feuille ou un ActiveX autorisé, utiliser #excelVbaDesignWorkbook ; ne jamais fabriquer un faux .frm/.frx.',
+			'Un .frm existant peut recevoir du code via #excelVbaWriteModule. Pour créer un vrai UserForm, ajouter ou repositionner ses contrôles, affecter une procédure événementielle complète, créer un bouton de feuille ou un contrôle MSForms intégré, utiliser #excelVbaDesignWorkbook. Ne jamais fabriquer un faux .frm/.frx.',
 			'Dans #excelVbaDesignWorkbook, setUserFormEventHandler accepte une unique procédure Private Sub objectName_eventName(...). Les signatures complexes avec paramètres sont autorisées ; replaceExisting doit être explicitement vrai pour remplacer un gestionnaire existant.',
 			'Pour créer, modifier ou supprimer de vrais tableaux ListObject et graphiques ChartObject éditables dans un XLSX ou XLSM, utiliser #excelWorkbookDesign avec des plages A1 locales simples. Plusieurs tableaux disjoints peuvent utiliser les mêmes colonnes.',
-			'Un customActiveX exige un ProgID déjà présent dans excelAiVbaStudio.allowedCustomActiveXProgIds. Ne jamais proposer de modifier cette liste sans demande explicite de l’utilisateur.',
+			"Pour les contrôles ActiveX, #excelVbaDesignWorkbook accepte uniquement les types MSForms intégrés. Ne fournis aucun ProgID.",
 			'Ne déclarer une écriture réussie qu’après le résultat de #excelVbaWriteModule, #excelVbaDesignWorkbook ou #excelWorkbookDesign, puis indiquer exactement targetWorkbookPath.',
 			'Les fichiers de ce dossier restent une copie de travail tant qu’aucun outil d’écriture ou enregistrement synchronisé n’a confirmé la modification du classeur.'
 		];
@@ -2185,7 +2187,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			'Commence par résumer les objets Excel, les modules, les classes et les UserForms.',
 			'Ne cible jamais un chemin contenant le composant exact .excel-ai-vba-backups.',
 			'Pour appliquer un .bas ou .cls, utilise #excelVbaWriteModule. Sur un .xlsx, reprends ensuite le targetWorkbookPath .xlsm renvoyé pour toutes les écritures suivantes.',
-			'Ne crée jamais de faux UserForm .frm ou .frx. Pour un nouveau UserForm réel, ajouter ou repositionner ses contrôles, affecter ses événements, créer ses boutons ou ActiveX autorisés, utilise #excelVbaDesignWorkbook ; MsgBox et InputBox ne sont pas des UserForms.',
+			'Ne crée jamais de faux UserForm .frm ou .frx. Pour un nouveau UserForm réel, ajouter ou repositionner ses contrôles, affecter ses événements, créer ses boutons ou contrôles MSForms intégrés, utilise #excelVbaDesignWorkbook. MsgBox et InputBox ne sont pas des UserForms.',
 			'Pour créer, modifier ou supprimer un vrai tableau ListObject ou un vrai graphique ChartObject éditable, utilise #excelWorkbookDesign. Les plages doivent rester locales au classeur et plusieurs tableaux disjoints peuvent utiliser les mêmes colonnes.',
 			'Pour un événement complexe, utilise setUserFormEventHandler avec une unique procédure Private Sub complète et replaceExisting=true uniquement si le remplacement est explicitement voulu.',
 			'Ne confirme une modification du classeur qu’après le succès de l’outil d’écriture concerné et donne le targetWorkbookPath exact.',

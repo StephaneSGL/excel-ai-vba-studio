@@ -191,8 +191,9 @@ function parseZoneIdentifier(bytes: Uint8Array, workbookPath: string): number {
     return zoneIds[0];
 }
 
-async function assertSafeZoneIdentifierForNativeAutomation(
-    workbookPath: string
+export async function assertSafeZoneIdentifierForNativeAutomation(
+    workbookPath: string,
+    policy: 'preserve' | 'require-absent' = 'preserve'
 ): Promise<void> {
     if (process.platform !== 'win32') return;
     const streamPath = `${workbookPath}:Zone.Identifier`;
@@ -227,6 +228,11 @@ async function assertSafeZoneIdentifierForNativeAutomation(
         if (zoneId === 3 || zoneId === 4) {
             throw new Error(
                 `Native Excel automation refused: the workbook is marked as Internet or Restricted Zone (ZoneId=${zoneId}). Trust and unblock it explicitly before editing: ${workbookPath}`
+            );
+        }
+        if (policy === 'require-absent') {
+            throw new Error(
+                `XLSM conversion refused: Excel Save As cannot guarantee preservation of Zone.Identifier (ZoneId=${zoneId}): ${workbookPath}`
             );
         }
     } finally {

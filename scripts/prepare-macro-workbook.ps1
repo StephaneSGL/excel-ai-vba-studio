@@ -133,6 +133,28 @@ function Release-ComObject {
     }
 }
 
+function Assert-UnmarkedBootstrapWorkbook {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    # SaveAs creates a new file and cannot guarantee preservation of the
+    # source's Mark of the Web. Never read or remove a mark to allow conversion.
+    # Enumerate names only, including hidden and empty streams. The default
+    # data stream must be present to distinguish absence from a failed probe.
+    $primaryCount = 0
+    Get-Item -LiteralPath $Path -Stream * -Force -ErrorAction Stop | ForEach-Object {
+        $name = [string]$_.Stream
+        if ($name -in @('$DATA', ':$DATA')) {
+            $primaryCount++
+        }
+        elseif ($name -imatch '^Zone[.]Identifier(:\$DATA)?$') {
+            throw 'XLSM conversion refused: Zone.Identifier is present. Verify the source before manually unblocking it.'
+        }
+    }
+    if ($primaryCount -ne 1) {
+        throw 'XLSM conversion refused: Zone.Identifier absence could not be verified.'
+    }
+}
+
 function Get-Sha256 {
     param(
         [Parameter(Mandatory = $true)]
@@ -215,6 +237,7 @@ if ([IO.Path]::GetExtension($sourcePath) -ine '.xlsx') {
 }
 Assert-OoxmlPackageUnsigned $sourcePath
 Assert-OoxmlPackageHasNoXlmMacroSheets $sourcePath
+Assert-UnmarkedBootstrapWorkbook $sourcePath
 
 if (
     [IO.Path]::GetFileName($componentFile) -cne $componentFile -or
@@ -365,9 +388,11 @@ try {
     $workbooks = $excel.Workbooks
     Set-ExcelAutomationSafety $excel -BeforeGuard
     $calculationGuardWorkbook = $workbooks.Add(-4167)
+    Assert-UnmarkedBootstrapWorkbook $sourcePath
     Set-ExcelAutomationSafety $excel
     $workbook = $workbooks.Open($sourcePath, 0, $true)
     Assert-ExcelAutomationSafety $excel
+    Assert-UnmarkedBootstrapWorkbook $sourcePath
     $workbook.SaveAs($stagingPath, 52)
     $stagingCreated = $true
 
@@ -487,6 +512,10 @@ try {
     if (Test-Path -LiteralPath $targetPath) {
         throw "Le classeur cible est apparu pendant la conversion : $targetPath"
     }
+    # The source hash covers the default data stream only. Recheck origin
+    # independently after Excel closes, immediately before the atomic move.
+    Assert-UnmarkedBootstrapWorkbook $stagingPath
+    Assert-UnmarkedBootstrapWorkbook $sourcePath
     [IO.File]::Move($stagingPath, $targetPath)
     $stagingCreated = $false
 }

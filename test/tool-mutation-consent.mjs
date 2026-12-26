@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-import { mkdtemp, writeFile, rm, realpath, lstat } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, rm, realpath, lstat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, relative, isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -18,9 +18,11 @@ let decision = 'Appliquer cette modification';
 let duringConfirmation;
 let duringMutation;
 let modalCalls = 0;
+let modalDetail;
 const workspace = { isTrusted: true, textDocuments: [], workspaceFolders: [{ uri: uri(temporary) }] };
 const window = { tabGroups: { all: [] }, async showWarningMessage(_message, options) {
   modalCalls++;
+  modalDetail = options.detail;
   assert.equal(options.modal, true);
   assert.ok(options.detail.includes(JSON.stringify(active.fsPath)));
   if (duringConfirmation) await duringConfirmation();
@@ -184,6 +186,54 @@ try {
     assert.ok((await design.prepareInvocation({ input: operations })).confirmationMessages);
     await design.invoke({ input: operations });
     assert.equal(calls.at(-1)[0], 'vbaDesign');
+    const standard = { type: 'commandButton', name: 'Apply', left: 0, top: 0, width: 40, height: 16 };
+    const creationRoutes = [
+      control => ({ kind: 'createUserForm', name: 'ExampleForm', controls: [control] }),
+      control => ({ kind: 'addUserFormControl', formName: 'ExistingForm', control }),
+      control => ({ kind: 'createWorksheetActiveXControl', sheetName: 'Sheet1', control }),
+    ];
+    const beforeControls = { modals: modalCalls, calls: calls.length };
+    for (const create of creationRoutes) {
+      for (const change of [
+        { type: 'customActiveX', progId: 'Workspace.Synthetic.1' },
+        { type: 'customActiveX' }, { type: 'constructor' },
+        { progId: 'Forms.Label.1' }, { ProgID: 'Workspace.Synthetic.1' },
+        { classId: 'Workspace.Synthetic.1' }, { '': '', progId: 'Forms.Label.1' },
+      ]) {
+        const request = { input: { operations: [create({ ...standard, ...change })] } };
+        await assert.rejects(design.prepareInvocation(request), /propriété|type|ProgID/);
+        await assert.rejects(design.invoke(request), /propriété|type|ProgID/);
+      }
+    }
+    await assert.rejects(design.prepareInvocation({ input: {
+      operations: [creationRoutes[2](standard)], allowedCustomActiveXProgIds: ['Workspace.Synthetic.1'],
+    } }), /propriété/);
+    assert.deepEqual({ modals: modalCalls, calls: calls.length }, beforeControls);
+
+    const nativeScript = await readFile(join(root, 'scripts/apply-vba-designer.ps1'), 'utf8');
+    const classes = [...nativeScript.matchAll(/^\s*'([a-zA-Z]+)'\s*=\s*'(Forms\.[a-zA-Z]+\.1)'/gm)];
+    assert.equal(classes.length, 12);
+    const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+    const schema = manifest.contributes.languageModelTools.find(tool => tool.name === 'excel_ai_vba_designWorkbook').inputSchema;
+    const shapes = schema.properties.operations.items.oneOf;
+    for (const shape of [shapes[0].properties.controls.items, shapes[3].properties.control, shapes[6].properties.control]) {
+      assert.deepEqual(shape.properties.type.enum, classes.map(([, type]) => type));
+      assert.equal('progId' in shape.properties, false);
+    }
+    const controls = classes.map(([, type], i) => ({ ...standard, type, name: 'Control' + i }));
+    const created = { input: { operations: [
+      { kind: 'createUserForm', name: 'Multiple', controls: controls.slice(0, -2) },
+      creationRoutes[1](controls.at(-2)), creationRoutes[2](controls.at(-1)),
+    ] } };
+    const preview = (await design.prepareInvocation(created)).confirmationMessages.message;
+    for (const [, type, progId] of classes) {
+      assert.ok(preview.includes(type) && preview.includes(progId), 'class mismatch for ' + type);
+    }
+    assert.match(preview, /immédiatement/);
+    assert.match(preview, /code natif/);
+    await design.invoke(created);
+    assert.equal(modalDetail, preview, 'the host dialog must identify every class before creation');
+    assert.deepEqual(calls.at(-1)[2], created.input.operations);
     const objectInput = { workbookPath: active.fsPath, operations: [{ kind: 'deleteWorksheetChart', sheetName: 'Sheet1', name: 'OldChart' }] };
     await assert.rejects(objects.invoke({ input: objectInput }), /Préparez/);
     await objects.prepareInvocation({ input: objectInput });

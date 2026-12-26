@@ -140,8 +140,9 @@ directs the user to native Excel or the VBE.
   not yet provide nested-container editing, z-order, font/color styling,
   multi-selection, copy/paste, or full native VBE parity.
 - Worksheet ActiveX creation and `Click` binding require Excel to permit
-  insertion. Third-party ProgIDs are denied unless the exact value is already
-  configured in `excelAiVbaStudio.allowedCustomActiveXProgIds`.
+  insertion. Manual Studio actions require an exact match in
+  `excelAiVbaStudio.allowedCustomActiveXProgIds` for third-party ProgIDs.
+  AI tools can create only supported built-in controls, regardless of this setting.
 - Explicit row heights and column widths are supported; implicit dimension
   resets remain refused. A resize that would move a protected control/drawing
   and rewrite its VML anchor also remains refused with explicit guidance.
