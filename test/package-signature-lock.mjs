@@ -289,6 +289,13 @@ async function checkBootstrapOrigin(directory) {
   };
   await checkZone(source, 'require-absent');
   await refuseBeforeExcel(/change depuis la confirmation/i);
+  if (process.platform === 'win32') {
+    const custom = source + ':OtherMetadata';
+    await writeFile(custom, 'keep');
+    await refuseBeforeExcel(/named stream/i);
+    assert.equal(await readFile(custom, 'utf8'), 'keep');
+    await rm(custom);
+  }
   for (const [content, reason] of [
     ['[ZoneTransfer]\r\nZoneId=3\r\n', /ZoneId=3/],
     ['[ZoneTransfer]\nZoneId=4\n', /ZoneId=4/],

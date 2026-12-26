@@ -6,9 +6,9 @@ import {
     getPortableXlsxPreservationIssue,
 } from '@/common/ooxmlPackageSignature';
 import { getPlatformCapabilities, NATIVE_EXCEL_UNAVAILABLE_MESSAGE, PORTABLE_PRESERVATION_MESSAGE } from '@/common/platformCapabilities';
-import { createPortableFile, savePortableFile } from '@/provider/portableFileSave';
+import { createPortableFile, getWindowsSaveIdentity, savePortableFile, saveWindowsFile } from '@/provider/portableFileSave';
 import { parseSafeExternalUri } from '@/common/webviewUri';
-import { requestWebviewLaunch } from '@/excelAiVbaStudio/webviewLaunch';
+import { requestWebviewAction, requestWebviewLaunch } from '@/excelAiVbaStudio/webviewLaunch';
 import { applyNativeExcelEdits } from '@/provider/nativeExcelBridge';
 import {
     assertExistingUriOoxmlPackageUnsignedForMutation,
@@ -80,14 +80,6 @@ export function shouldSkipFileChange(uri: Uri): boolean {
     );
 }
 
-function setDirty(handler: Handler, uri: Uri, dirty: boolean): void {
-    const fileName = basename(uri.fsPath);
-    handler.panel.title = fileName;
-    if (dirty) {
-        void vscode.commands.executeCommand('workbench.action.keepEditor');
-    }
-}
-
 function toBytes(content: unknown): Uint8Array {
     if (Array.isArray(content)) {
         if (content.length > 128 * 1024 * 1024 || content.some(value => !Number.isInteger(value) || value < 0 || value > 255)) {
@@ -153,6 +145,7 @@ export function handleCommonEvent(
 ): void {
     let nativeLoadGeneration: string | undefined;
     let loadedSourceSha256: string | undefined;
+    let windowsSaveIdentity: string | undefined;
     const nativeExcel = getPlatformCapabilities().nativeExcel;
     let sendQueue: Promise<void> = Promise.resolve();
     let restoredSheets = lifecycle?.restoredSheets;
@@ -205,24 +198,48 @@ export function handleCommonEvent(
         }
     };
 
-    const runNativeCommand = (command: string, argument: unknown = uri) => {
+    const currentEditor = () => {
+        const version = loadVersion;
+        const hash = loadedSourceSha256;
+        return () => {
+            if (disposed || version !== loadVersion || !hash || hash !== loadedSourceSha256) return false;
+            const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+            return input instanceof vscode.TabInputCustom &&
+                input.viewType === 'excelAiVbaStudio.officeViewer' &&
+                input.uri.toString() === uri.toString();
+        };
+    };
+
+    const launchExcel = (command: 'excelAiVbaStudio.openExcel' | 'excelAiVbaStudio.openVbe') => {
         if (!nativeExcel) throw new Error(NATIVE_EXCEL_UNAVAILABLE_MESSAGE);
-        if (command === 'excelAiVbaStudio.openExcel' || command === 'excelAiVbaStudio.openVbe') {
-            const version = loadVersion;
-            return requestWebviewLaunch(handler.panel, uri, command, () => {
-                if (disposed || version !== loadVersion || !loadedSourceSha256) return false;
-                const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
-                return input instanceof vscode.TabInputCustom &&
-                    input.viewType === 'excelAiVbaStudio.officeViewer' &&
-                    input.uri.toString() === uri.toString();
-            });
-        }
-        return vscode.commands.executeCommand(command, argument);
+        return requestWebviewLaunch(handler.panel, uri, command, currentEditor());
+    };
+
+    const requestWorkbookCommand = (
+        command: 'excelAiVbaStudio.openVbaDeveloper' | 'excelAiVbaStudio.openVbaExplorer' |
+            'excelAiVbaStudio.exportWorkbook' | 'excelAiVbaStudio.askCopilotAboutWorkbook',
+        title: string, detail: string, request?: string
+    ) => {
+        if (!nativeExcel) throw new Error(NATIVE_EXCEL_UNAVAILABLE_MESSAGE);
+        return requestWebviewAction(handler.panel, uri, currentEditor(), {
+            target: 'nativeWorkbook', title, label: 'Continuer',
+            detail: [
+                "Les modifications en attente peuvent être enregistrées avant l'export local du classeur et de son code VBA.",
+                detail,
+                ...(request ? [`Demande transmise à Copilot\n${JSON.stringify(request)}`] : [])
+            ].join('\n\n'),
+        }, async approval => {
+            await assertPortableSourceUnchanged();
+            if (!approval.isCurrent()) return;
+            const uri = approval.workbookUri;
+            await vscode.commands.executeCommand(command, command === 'excelAiVbaStudio.askCopilotAboutWorkbook'
+                ? { resourceUri: uri, request } : uri);
+        });
     };
 
     const updateDirty = (dirty: boolean): void => {
         hasUnsavedChanges = dirty;
-        setDirty(handler, uri, dirty);
+        handler.panel.title = basename(uri.fsPath);
         if (dirty) {
             lifecycle?.markChanged();
         }
@@ -237,6 +254,7 @@ export function handleCommonEvent(
             failPendingSave(new Error('Save cancelled because the spreadsheet is reloading.'));
             loadVersion += 1;
             loadedSourceSha256 = undefined;
+            windowsSaveIdentity = undefined;
             nativeLoadGeneration = undefined;
             await refreshReadOnlyState();
             if (disposed) return;
@@ -252,11 +270,18 @@ export function handleCommonEvent(
             nativeLoadGeneration = supportsNativeWorkbookObjectEditing(uri)
                 ? randomUUID()
                 : undefined;
-            loadedSourceSha256 = await emitFileOfficeOpen(handler, uri, {
+            // A linked/read-only source may still be viewed or exported to a
+            // new name. Never authorize in-place persistence without its ID.
+            const probeIdentity = async () => process.platform === 'win32' && uri.scheme === 'file'
+                ? getWindowsSaveIdentity(uri.fsPath).catch(() => undefined) : undefined;
+            const before = await probeIdentity();
+            const openedSha = await emitFileOfficeOpen(handler, uri, {
                 nativeLoadGeneration,
                 backupSheets: restoredSheets,
                 backupSourceSha256: restoredSourceSha256,
             });
+            if (before && before === await probeIdentity()) windowsSaveIdentity = before;
+            loadedSourceSha256 = openedSha;
             restoredSheets = undefined;
             restoredSourceSha256 = undefined;
         });
@@ -473,8 +498,11 @@ export function handleCommonEvent(
 
     handler
         .on('editInVSCode', (full: boolean) => {
-            const side = full ? vscode.ViewColumn.Active : vscode.ViewColumn.Beside;
-            return vscode.commands.executeCommand('vscode.openWith', uri, 'default', side);
+            const side = full === true ? vscode.ViewColumn.Active : vscode.ViewColumn.Beside;
+            return requestWebviewAction(handler.panel, uri, currentEditor(), {
+                target: 'editor', title: "Ouvrir ce fichier dans l'éditeur de texte de VS Code ?",
+                label: 'Ouvrir', detail: full === true ? 'Dans le groupe actif.' : 'Dans un groupe adjacent.',
+            }, () => vscode.commands.executeCommand('vscode.openWith', uri, 'default', side));
         })
         .on('init', () => send())
         .on('fileChange', () => {
@@ -574,7 +602,9 @@ export function handleCommonEvent(
                 await assertPortableOutput(bytes, extname(uri.fsPath).toLowerCase());
                 assertCurrentSave(request);
                 fileSaveTimes[uri.toString()] = Date.now();
-                if (uri.scheme === 'file' && process.platform !== 'win32') {
+                if (uri.scheme === 'file' && process.platform === 'win32') {
+                    loadedSourceSha256 = await saveWindowsFile(uri.fsPath, bytes, request.sourceSha256!, windowsSaveIdentity, () => assertCurrentSave(request));
+                } else if (uri.scheme === 'file') {
                     loadedSourceSha256 = await savePortableFile(uri.fsPath, bytes, request.sourceSha256!, () => assertCurrentSave(request));
                 } else {
                     await workspace.fs.writeFile(uri, bytes);
@@ -654,7 +684,9 @@ export function handleCommonEvent(
                 fileSaveTimes[target.toString()] = Date.now();
                 if (target.scheme === 'file' && target.toString() !== uri.toString()) {
                     await createPortableFile(target.fsPath, bytes, () => assertCurrentSave(request));
-                } else if (target.scheme === 'file' && process.platform !== 'win32') {
+                } else if (target.scheme === 'file' && process.platform === 'win32') {
+                    loadedSourceSha256 = await saveWindowsFile(target.fsPath, bytes, request.sourceSha256!, windowsSaveIdentity, () => assertCurrentSave(request));
+                } else if (target.scheme === 'file') {
                     loadedSourceSha256 = await savePortableFile(target.fsPath, bytes, request.sourceSha256!, () => assertCurrentSave(request));
                 } else {
                     await workspace.fs.writeFile(target, bytes);
@@ -837,45 +869,36 @@ export function handleCommonEvent(
                 });
             }
         })
-        .on('newWorkbook', () => vscode.commands.executeCommand('excelAiVbaStudio.newWorkbook'))
-        .on('openVbaDeveloper', () =>
-            runNativeCommand(
-                'excelAiVbaStudio.openVbaDeveloper',
-                uri
-            )
-        )
-        .on('openExcel', () =>
-            runNativeCommand('excelAiVbaStudio.openExcel', uri)
-        )
-        .on('openVbe', () =>
-            runNativeCommand('excelAiVbaStudio.openVbe', uri)
-        )
-        .on('exportWorkbookContext', () =>
-            runNativeCommand(
-                'excelAiVbaStudio.exportWorkbook',
-                uri
-            )
-        )
-        .on('openVbaExplorer', () =>
-            runNativeCommand(
-                'excelAiVbaStudio.openVbaExplorer',
-                uri
-            )
-        )
-        .on('askCopilotAboutWorkbook', (request?: string) =>
-            runNativeCommand(
-                'excelAiVbaStudio.askCopilotAboutWorkbook',
-                {
-                    resourceUri: uri,
-                    request: typeof request === 'string' ? request.slice(0, 4000) : undefined,
-                }
-            )
-        )
+        .on('newWorkbook', () => requestWebviewAction(handler.panel, uri, currentEditor(), {
+            target: 'editor', title: 'Créer un nouveau classeur ?', label: 'Choisir la destination',
+            detail: 'VS Code vous demandera où enregistrer le nouveau fichier.',
+        }, () => vscode.commands.executeCommand('excelAiVbaStudio.newWorkbook')))
+        .on('openVbaDeveloper', () => requestWorkbookCommand(
+            'excelAiVbaStudio.openVbaDeveloper', 'Ouvrir le mode Développeur VBA ?',
+            'Une nouvelle fenêtre VS Code ouvrira le dossier VBA généré, avec les instructions Copilot.'
+        ))
+        .on('openExcel', () => launchExcel('excelAiVbaStudio.openExcel'))
+        .on('openVbe', () => launchExcel('excelAiVbaStudio.openVbe'))
+        .on('exportWorkbookContext', () => requestWorkbookCommand(
+            'excelAiVbaStudio.exportWorkbook', 'Exporter le contexte du classeur ?',
+            'VS Code enregistrera les données localement et ouvrira le contexte du classeur.'
+        ))
+        .on('openVbaExplorer', () => requestWorkbookCommand(
+            'excelAiVbaStudio.openVbaExplorer', 'Ouvrir le Studio VBA ?',
+            'Le dossier VBA généré et les instructions Copilot seront ajoutés à votre espace de travail.'
+        ))
+        .on('askCopilotAboutWorkbook', (request?: string) => requestWorkbookCommand(
+            'excelAiVbaStudio.askCopilotAboutWorkbook', 'Demander une analyse du classeur à Copilot ?',
+            "Le dossier VBA sera ajouté à votre espace de travail. Copilot peut envoyer les données et le code à un service distant. En cas d'échec, la demande sera copiée dans le presse-papiers.",
+            typeof request === 'string' ? request.trim().slice(0, 4000) : undefined
+        ))
         .on('openExternal', (url: string) => {
             const externalUri = parseSafeExternalUri(url);
-            if (externalUri) {
-                return vscode.env.openExternal(externalUri);
-            }
+            if (!externalUri) return;
+            return requestWebviewAction(handler.panel, uri, currentEditor(), {
+                target: 'editor', title: 'Ouvrir ce lien dans une application externe ?', label: 'Ouvrir le lien',
+                detail: JSON.stringify(externalUri.toString()),
+            }, () => vscode.env.openExternal(externalUri));
         })
         .on('dispose', () => {
             disposed = true;

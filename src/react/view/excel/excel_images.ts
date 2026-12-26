@@ -1,5 +1,6 @@
 import type * as ExcelJS from '@cweijan/exceljs';
-import { SpreadsheetBudget } from './spreadsheet_limits';
+import { scanMarkup } from './ooxml_namespace';
+import { assertImageAnchor, SpreadsheetBudget, SPREADSHEET_LIMITS, spreadsheetLimit } from './spreadsheet_limits';
 
 export interface SheetImageAnchor {
     /** 0-based，可为小数（表示在单元格内的偏移） */
@@ -85,12 +86,67 @@ export function mediaToSheetImageData(media: ImageMedia, budget = new Spreadshee
     return null;
 }
 
+// ExcelJS parses integers permissively and converts missing/NaN coordinates to
+// zero. Require complete, non-negative markers before that conversion.
+export function inspectDrawingAnchors(xml: string): void {
+    let marker: Set<string> | undefined;
+    let field: string | undefined;
+    let offset = 0;
+    const valid = scanMarkup(xml, (start, end, closing) => {
+        const tag = xml.slice(start, end + 1);
+        const name = /^<\/?(?:[\w.-]+:)?([\w.-]+)(?=[\s/>])/.exec(tag)?.[1];
+        if (field) {
+            const value = xml.slice(offset, start).trim();
+            if (!closing || name !== field || !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+                spreadsheetLimit('invalid drawing coordinate');
+            }
+            field = undefined;
+        } else if (name === 'from' || name === 'to') {
+            if (closing) {
+                if (!marker?.has('row') || !marker.has('col')) spreadsheetLimit('missing drawing coordinate');
+                marker = undefined;
+            } else {
+                if (marker) spreadsheetLimit('nested drawing marker');
+                marker = new Set();
+            }
+        } else if (marker && !closing && ['row', 'col', 'rowOff', 'colOff'].includes(name)) {
+            if (marker.has(name)) spreadsheetLimit('duplicate drawing coordinate');
+            marker.add(name);
+            field = name;
+            offset = end + 1;
+        }
+    });
+    if (!valid || marker || field) spreadsheetLimit('invalid drawing markup');
+}
+
+type ImagePoint = { col: number; row: number } & Partial<ExcelJS.IAnchor>;
+
+function checkNativePoint(point: ImagePoint): void {
+    // The fractional getters call getColumn/getRow, which may allocate rows
+    // and columns. Check the underlying integer indices before touching them.
+    for (const [value, limit] of [
+        [point.nativeCol, SPREADSHEET_LIMITS.columns],
+        [point.nativeRow, SPREADSHEET_LIMITS.rows],
+    ]) {
+        if (value !== undefined && (!Number.isSafeInteger(value) || value < 0 || value >= limit)) {
+            spreadsheetLimit('invalid image position');
+        }
+    }
+    for (const offset of [point.nativeColOff, point.nativeRowOff]) {
+        if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0
+            || offset > SPREADSHEET_LIMITS.imagePixelsPerSide * 9525)) spreadsheetLimit('invalid image offset');
+    }
+}
+
 function readImageAnchor(range: {
-    tl: { col: number; row: number };
-    br?: { col: number; row: number };
+    tl: ImagePoint;
+    br?: ImagePoint;
     ext?: { width: number; height: number };
     editAs?: string;
 }): SheetImageAnchor {
+    if (!range?.tl) spreadsheetLimit('missing image anchor');
+    checkNativePoint(range.tl);
+    if (range.br) checkNativePoint(range.br);
     const anchor: SheetImageAnchor = {
         col: range.tl.col,
         row: range.tl.row,
@@ -116,19 +172,19 @@ export function readWorksheetImages(
     const images: SheetImage[] = [];
     for (let i = 0; i < items.length; i += 1) {
         const item = items[i];
+        const anchor = readImageAnchor(item.range);
+        budget.image(anchor);
         const imageId = Number(item.imageId);
         if (Number.isNaN(imageId)) continue;
         const media = workbook.getImage(imageId);
         const payload = mediaToSheetImageData(media, budget);
         if (!payload) continue;
-        const range = item.range;
-        if (!range?.tl) continue;
         images.push({
             id: `img_${i}`,
             imageId,
             extension: payload.extension,
             base64: payload.base64,
-            anchor: readImageAnchor(range),
+            anchor,
         });
     }
     return images;
@@ -154,6 +210,7 @@ export function readWorksheetBackgroundImage(
 }
 
 export function buildExcelJsImageRange(anchor: SheetImageAnchor) {
+    assertImageAnchor(anchor);
     if (anchor.width != null && anchor.height != null) {
         return {
             tl: { col: anchor.col, row: anchor.row },
@@ -161,16 +218,9 @@ export function buildExcelJsImageRange(anchor: SheetImageAnchor) {
             ...(anchor.editAs ? { editAs: anchor.editAs } : {}),
         };
     }
-    if (anchor.brCol != null && anchor.brRow != null) {
-        return {
-            tl: { col: anchor.col, row: anchor.row },
-            br: { col: anchor.brCol, row: anchor.brRow },
-            ...(anchor.editAs ? { editAs: anchor.editAs } : {}),
-        };
-    }
     return {
         tl: { col: anchor.col, row: anchor.row },
-        ext: { width: anchor.width ?? 64, height: anchor.height ?? 64 },
+        br: { col: anchor.brCol, row: anchor.brRow },
         ...(anchor.editAs ? { editAs: anchor.editAs } : {}),
     };
 }

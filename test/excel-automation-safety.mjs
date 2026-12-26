@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { verifyOfflinePreflight } from './offline-excel-preflight.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const scripts = ['office-ai-export.ps1', 'prepare-macro-workbook.ps1', 'office-ai-apply-edits.ps1', 'apply-vba-designer.ps1'];
@@ -17,6 +18,8 @@ for (const name of scripts) {
   for (let index = 0; index < lines.length; index++) {
     if (!/\$workbooks\d*\.Open\(/i.test(lines[index])) continue;
     openCount++;
+    const target = lines[index].match(/\.Open\((\$\w+),/i)[1];
+    assert.equal(lines[index - 2].trim(), 'Assert-OoxmlOfflineAutomation ' + target, `${name} preflights the exact file before opening`);
     assert.match(lines[index - 1], /Set-ExcelAutomationSafety \$\w+\s*$/, `${name}:${index + 1} must set/verify policy before Open`);
     assert.match(lines[index + 1], /Assert-ExcelAutomationSafety \$\w+\s*$/, `${name}:${index + 1} must verify policy after Open`);
     assert.match(lines[index], /\.Open\(\$\w+, 0, \$(?:true|false)\)/i);
@@ -36,5 +39,6 @@ if (result.error?.code === 'ENOENT' && process.platform !== 'win32') {
   assert.ifError(result.error);
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   assert.match(result.stdout, /Synthetic Excel automation safety tests passed/);
+  await verifyOfflinePreflight(root, powershell);
   console.log('Excel automation safety passed: all six call sites, read-back failures, policy drift, ownership, cleanup, and PID reuse.');
 }

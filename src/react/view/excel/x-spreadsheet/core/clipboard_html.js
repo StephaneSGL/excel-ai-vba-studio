@@ -1,4 +1,5 @@
 /* global document, window */
+import { typelessCellText } from './clipboard_text';
 
 export const MAX_HTML_CLIPBOARD_ROWS = 1_048_576;
 export const MAX_HTML_CLIPBOARD_COLUMNS = 16_384;
@@ -297,7 +298,7 @@ export function formatHtmlClipboard(data, range) {
         continue;
       }
       const style = data.getCellStyleOrDefault(ri, ci);
-      const text = data.getCellTextOrDefault(ri, ci);
+      const text = typelessCellText(data.getCell?.(ri, ci) ?? data.getCellTextOrDefault(ri, ci));
       let extraAttrs = '';
       if (merge) {
         const rowspan = Math.min(merge.eri, eri) - ri + 1;

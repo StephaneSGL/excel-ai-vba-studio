@@ -1,4 +1,5 @@
 import { expr2xy } from './alphabet';
+import { cachedFormulaResult } from './cell';
 
 function normalizeAddress(address) {
   const withoutSheet = `${address || ''}`.split('!').pop().replace(/\$/g, '');
@@ -32,7 +33,8 @@ function rangesForRef(ref) {
 
 function cellValue(cell) {
   if (!cell) return '';
-  if (cell.formulaResult !== undefined) return cell.formulaResult;
+  const cached = cachedFormulaResult(cell);
+  if (cached !== undefined) return cached;
   const text = `${cell.text ?? ''}`.trim();
   if (text === '') return '';
   const number = Number(text.replace(/\s/g, '').replace(',', '.'));

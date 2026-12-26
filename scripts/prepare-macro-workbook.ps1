@@ -149,6 +149,9 @@ function Assert-UnmarkedBootstrapWorkbook {
         elseif ($name -imatch '^Zone[.]Identifier(:\$DATA)?$') {
             throw 'XLSM conversion refused: Zone.Identifier is present. Verify the source before manually unblocking it.'
         }
+        else {
+            throw 'XLSM conversion refused: a named stream cannot be preserved.'
+        }
     }
     if ($primaryCount -ne 1) {
         throw 'XLSM conversion refused: Zone.Identifier absence could not be verified.'
@@ -389,6 +392,7 @@ try {
     Set-ExcelAutomationSafety $excel -BeforeGuard
     $calculationGuardWorkbook = $workbooks.Add(-4167)
     Assert-UnmarkedBootstrapWorkbook $sourcePath
+    Assert-OoxmlOfflineAutomation $sourcePath
     Set-ExcelAutomationSafety $excel
     $workbook = $workbooks.Open($sourcePath, 0, $true)
     Assert-ExcelAutomationSafety $excel

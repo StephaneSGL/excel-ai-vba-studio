@@ -14,6 +14,8 @@ import { handler } from "../../util/vscode";
 import * as XLSX from 'xlsx';
 import type Spreadsheet from './x-spreadsheet/index';
 import type { CellData, RowData, SheetData } from './x-spreadsheet/index';
+import { typelessCellText } from './x-spreadsheet/core/clipboard_text';
+import { cachedFormulaResult } from './x-spreadsheet/core/cell';
 import { CsvEncoding, encodeCsvText } from './csvEncoding';
 import { DEFAULT_ROW_HEIGHT_PX, freezeExprToExcelView, pxToExcelRowHeight } from './excel_meta';
 import { patchWorksheetSortStateXml } from './excel_sort_state';
@@ -367,7 +369,7 @@ async function writeSheetToExcelJs(worksheet: ExcelJS.Worksheet, workbook: Excel
                 if (hl?.link) {
                     writeCellHyperlink(excelCell, cellData.text ?? '', hl);
                 } else {
-                    setCellValue(excelCell, cellData.text ?? '', cellData.formulaResult, cellData.sourceScalar);
+                    setCellValue(excelCell, cellData.text ?? '', cachedFormulaResult(cellData), cellData.sourceScalar);
                 }
                 if (cellData.style != null && styles[cellData.style]) {
                     applySpreadsheetStyle(excelCell, styles[cellData.style]);
@@ -429,7 +431,7 @@ function applyColWidths(ws: XLSX.WorkSheet, xws: SheetData) {
     ws['!cols'] = colWidths;
 }
 
-function dataToSheetJs(xws: SheetData) {
+function dataToSheetJs(xws: SheetData, getText: (cell: CellData) => string = cell => cell.text) {
     const aoa: string[][] = [];
     const rowobj = xws.rows;
     if (!rowobj?.len) {
@@ -444,12 +446,23 @@ function dataToSheetJs(xws: SheetData) {
         for (const ciKey of Object.keys(row.cells ?? {})) {
             const ci = Number(ciKey);
             if (Number.isNaN(ci)) continue;
-            aoa[ri][ci] = row.cells[ci].text;
+            aoa[ri][ci] = getText(row.cells[ci]);
         }
     }
     const ws = XLSX.utils.aoa_to_sheet(aoa);
     applyColWidths(ws, xws);
     return ws;
+}
+
+function delimitedText(sheet: SheetData, delimiter: string): string {
+    // SheetJS quotes LF but misses standalone CR, also a row separator in Excel.
+    let forceQuotes = false;
+    const data = dataToSheetJs(sheet, cell => {
+        const text = typelessCellText(cell);
+        if (text.includes('\r')) forceQuotes = true;
+        return text;
+    });
+    return XLSX.utils.sheet_to_csv(data, { FS: delimiter, forceQuotes });
 }
 
 function assertSheetJsExportBudget(sheets: SheetData[], format: string): void {
@@ -530,7 +543,7 @@ export async function exportSaveAs(
     if (ext === 'csv' || ext === 'tsv') {
         assertSheetJsExportBudget(sheets.slice(0, 1), ext);
         const fs = ext === 'tsv' ? '\t' : csvDelimiter;
-        const csvContent = XLSX.utils.sheet_to_csv(dataToSheetJs(sheets[0]), { FS: fs });
+        const csvContent = delimitedText(sheets[0], fs);
         const bytes = encodeCsvText(csvContent, csvEncoding);
         handler.emit('saveAs', { content: [...bytes], ext, requestId });
         return;
@@ -560,7 +573,7 @@ export async function export_xlsx(
     if (ext === 'csv' || ext === 'tsv') {
         assertSheetJsExportBudget(sheets.slice(0, 1), ext);
         const fs = ext === 'tsv' ? '\t' : csvDelimiter;
-        const csvContent = XLSX.utils.sheet_to_csv(dataToSheetJs(sheets[0]), { FS: fs });
+        const csvContent = delimitedText(sheets[0], fs);
         const bytes = encodeCsvText(csvContent, csvEncoding);
         handler.emit('save', { content: [...bytes], requestId: options?.requestId });
     }

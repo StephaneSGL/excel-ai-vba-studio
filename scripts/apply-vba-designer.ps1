@@ -744,6 +744,7 @@ function Open-WorkbookReadOnly {
     $workbooks = $null; $wb = $null
     try {
         $workbooks = $Excel.Workbooks
+        Assert-OoxmlOfflineAutomation $Path
         Set-ExcelAutomationSafety $Excel
         $wb = $workbooks.Open($Path, 0, $true)  # ReadOnly
         Assert-ExcelAutomationSafety $Excel
@@ -1327,6 +1328,7 @@ try {
     $workbooks1 = $null
     try {
         $workbooks1 = $excel1.Workbooks
+        Assert-OoxmlOfflineAutomation $stagingPath
         Set-ExcelAutomationSafety $excel1
         $wbStaging = $workbooks1.Open($stagingPath, 0, $false)
         Assert-ExcelAutomationSafety $excel1

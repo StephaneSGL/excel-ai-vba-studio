@@ -74,10 +74,73 @@ try {
   const compiled = join(temp, 'save.mjs');
   await build({ entryPoints: [join(root, 'src/provider/portableFileSave.ts')], outfile: compiled,
     bundle: true, format: 'esm', platform: 'node', logLevel: 'silent' });
-  const { createPortableFile, savePortableFile } = await import(pathToFileURL(compiled).href);
+  const { createPortableFile, savePortableFile, getWindowsSaveIdentity, saveWindowsFile } =
+    await import(pathToFileURL(compiled).href);
+  assert.equal(typeof getWindowsSaveIdentity, 'function');
+  assert.equal(typeof saveWindowsFile, 'function');
   const file = join(temp, 'synthetic.xlsx');
   const original = Buffer.from('synthetic original bytes');
   const edited = Buffer.from('synthetic edited bytes');
+  const bound = join(temp, 'bound.xlsx');
+  const displaced = join(temp, 'displaced.xlsx');
+  await writeFile(bound, original);
+  const identity = await getWindowsSaveIdentity(bound);
+  assert.ok(identity);
+  const commit = (bytes = edited, digestAtLoad = digest(original), validate) =>
+    saveWindowsFile(bound, bytes, digestAtLoad, identity, validate);
+  await fs.rename(bound, displaced);
+  await writeFile(bound, original);
+  await assert.rejects(commit(), /identity|replaced/i, 'even identical bytes cannot authorize a different file');
+  await fs.unlink(bound);
+  await fs.rename(displaced, bound);
+  await link(bound, displaced);
+  await assert.rejects(commit(), /hard link/i);
+  assert.deepEqual(await readFile(displaced), original);
+  await fs.unlink(displaced);
+  await assert.rejects(commit(edited, digest(edited)), /changed|reload/i);
+  await assert.rejects(commit(edited, digest(original), () => { throw new Error('cancel'); }), /cancel/);
+  assert.deepEqual(await readFile(bound), original);
+  if (process.platform === 'win32') {
+    await writeFile(bound + ':Zone.Identifier', '[ZoneTransfer]\r\nZoneId=2');
+    await writeFile(bound + ':OtherMetadata', 'keep');
+  }
+  assert.equal(await commit(), digest(edited));
+  assert.equal(await getWindowsSaveIdentity(bound), identity);
+  assert.deepEqual(await readFile(bound), edited);
+  if (process.platform === 'win32') {
+    assert.equal(await readFile(bound + ':Zone.Identifier', 'utf8'), '[ZoneTransfer]\r\nZoneId=2');
+    assert.equal(await readFile(bound + ':OtherMetadata', 'utf8'), 'keep');
+  }
+  const handleOpen = fs.open;
+  const partial = mock.method(fs, 'open', async (...args) => {
+    const handle = await handleOpen(...args);
+    if (args[0] === bound) {
+      const actualWrite = handle.write.bind(handle);
+      handle.write = async (data, offset, length, position) => {
+        handle.write = actualWrite;
+        await actualWrite(data, offset, Math.min(3, length), position);
+        throw new Error('simulated partial I/O');
+      };
+    }
+    return handle;
+  });
+  try {
+    await assert.rejects(commit(original, digest(edited)), /simulated partial/);
+    assert.deepEqual(await readFile(bound), edited, 'write failure restores the original via the retained handle');
+  } finally { partial.mock.restore(); }
+  const swap = mock.method(fs, 'open', async (...args) => {
+    const handle = await handleOpen(...args);
+    if (args[0] === bound) {
+      await fs.rename(bound, displaced);
+      await writeFile(bound, original);
+    }
+    return handle;
+  });
+  try {
+    await assert.rejects(commit(original, digest(edited)), /identity|replaced|changed/i);
+  } finally { swap.mock.restore(); }
+  assert.deepEqual(await readFile(bound), original);
+  assert.deepEqual(await readFile(displaced), edited);
   assert.equal(await createPortableFile(file, original), digest(original));
   if (process.platform === 'linux') {
     assert.equal((await stat(file)).mode & 0o777, 0o600, 'new copies are private to the owner');
@@ -193,6 +256,7 @@ try {
       await mkdir(nested);
       const junction = join(canonicalTemp, 'synthetic-junction');
       await symlink(directory, junction, 'junction');
+      await assert.rejects(getWindowsSaveIdentity(join(junction, preservedName)), /symbolic links or junctions/);
       await assert.rejects(createPortableFile(join(junction, 'Nested', 'refused.xlsx'), edited), /symbolic links or junctions/);
       assert.deepEqual(await readdir(nested), [], 'an ancestor junction must not redirect the destination');
 

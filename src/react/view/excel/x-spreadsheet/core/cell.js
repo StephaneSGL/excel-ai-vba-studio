@@ -1,227 +1,182 @@
-import { expr2xy, xy2expr } from './alphabet';
-import { numberCalc } from './helper';
+import { spreadsheetAddress, spreadsheetRange } from '../../spreadsheet_limits';
 
-// Converting infix expression to a suffix expression
-// src: AVERAGE(SUM(A1,A2), B1) + 50 + B20
-// return: [A1, A2], SUM[, B1],AVERAGE,50,+,B20,+
-const infixExprToSuffixExpr = (src) => {
-  const operatorStack = [];
-  const stack = [];
-  let subStrs = []; // SUM, A1, B2, 50 ...
-  let fnArgType = 0; // 1 => , 2 => :
-  let fnArgOperator = '';
-  let fnArgsLen = 1; // A1,A2,A3...
-  let oldc = '';
-  for (let i = 0; i < src.length; i += 1) {
-    const c = src.charAt(i);
-    if (c !== ' ') {
-      if (c >= 'a' && c <= 'z') {
-        subStrs.push(c.toUpperCase());
-      } else if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || c === '.') {
-        subStrs.push(c);
-      } else if (c === '"') {
-        i += 1;
-        while (src.charAt(i) !== '"') {
-          subStrs.push(src.charAt(i));
-          i += 1;
-        }
-        stack.push(`"${subStrs.join('')}`);
-        subStrs = [];
-      } else if (c === '-' && /[+\-*/,(]/.test(oldc)) {
-        subStrs.push(c);
-      } else {
-        // console.log('subStrs:', subStrs.join(''), stack);
-        if (c !== '(' && subStrs.length > 0) {
-          stack.push(subStrs.join(''));
-        }
-        if (c === ')') {
-          let c1 = operatorStack.pop();
-          if (fnArgType === 2) {
-            // fn argument range => A1:B5
-            try {
-              const [ex, ey] = expr2xy(stack.pop());
-              const [sx, sy] = expr2xy(stack.pop());
-              // console.log('::', sx, sy, ex, ey);
-              let rangelen = 0;
-              for (let x = sx; x <= ex; x += 1) {
-                for (let y = sy; y <= ey; y += 1) {
-                  stack.push(xy2expr(x, y));
-                  rangelen += 1;
-                }
-              }
-              stack.push([c1, rangelen]);
-            } catch (e) {
-              // console.log(e);
-            }
-          } else if (fnArgType === 1 || fnArgType === 3) {
-            if (fnArgType === 3) stack.push(fnArgOperator);
-            // fn argument => A1,A2,B5
-            stack.push([c1, fnArgsLen]);
-            fnArgsLen = 1;
-          } else {
-            // console.log('c1:', c1, fnArgType, stack, operatorStack);
-            while (c1 !== '(') {
-              stack.push(c1);
-              if (operatorStack.length <= 0) break;
-              c1 = operatorStack.pop();
-            }
-          }
-          fnArgType = 0;
-        } else if (c === '=' || c === '>' || c === '<') {
-          const nc = src.charAt(i + 1);
-          fnArgOperator = c;
-          if (nc === '=' || nc === '-') {
-            fnArgOperator += nc;
-            i += 1;
-          }
-          fnArgType = 3;
-        } else if (c === ':') {
-          fnArgType = 2;
-        } else if (c === ',') {
-          if (fnArgType === 3) {
-            stack.push(fnArgOperator);
-          }
-          fnArgType = 1;
-          fnArgsLen += 1;
-        } else if (c === '(' && subStrs.length > 0) {
-          // function
-          operatorStack.push(subStrs.join(''));
-        } else {
-          // priority: */ > +-
-          // console.log('xxxx:', operatorStack, c, stack);
-          if (operatorStack.length > 0 && (c === '+' || c === '-')) {
-            let top = operatorStack[operatorStack.length - 1];
-            if (top !== '(') stack.push(operatorStack.pop());
-            if (top === '*' || top === '/') {
-              while (operatorStack.length > 0) {
-                top = operatorStack[operatorStack.length - 1];
-                if (top !== '(') stack.push(operatorStack.pop());
-                else break;
-              }
-            }
-          } else if (operatorStack.length > 0) {
-            const top = operatorStack[operatorStack.length - 1];
-            if (top === '*' || top === '/') stack.push(operatorStack.pop());
-          }
-          operatorStack.push(c);
-        }
-        subStrs = [];
-      }
-      oldc = c;
+// This is a preview of the menu's small formula subset. All nested expressions
+// and referenced cells share one budget for the entire preview.
+const MAX_LENGTH = 8192;
+const MAX_DEPTH = 32;
+const MAX_TEXT = 65536;
+const precedence = { '=': 1, '<>': 1, '<': 1, '>': 1, '<=': 1, '>=': 1, '+': 2, '-': 2, '*': 3, '/': 3 };
+
+function requirePreview(condition) {
+  if (!condition) throw new Error('Unsupported formula preview');
+}
+
+export function cachedFormulaResult(cell) {
+  if (cell?.formulaSource !== undefined && cell.formulaSource !== cell.text) return undefined;
+  return cell?.formulaResult;
+}
+
+function tokenize(text, budget) {
+  requirePreview(text.length <= MAX_LENGTH);
+  // Sticky matching advances by one complete token or rejects the formula.
+  const next = /\s+|"(?:[^"]|"")*"|\$?[a-z]+\$?\d*|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|<=|>=|<>|[(),:+*/=<>-]/iy;
+  const tokens = [];
+  next.lastIndex = 1;
+  while (next.lastIndex < text.length) {
+    const match = next.exec(text);
+    requirePreview(match);
+    if (!/^\s/.test(match[0])) {
+      requirePreview(--budget.tokens >= 0);
+      tokens.push(match[0]);
     }
   }
-  if (subStrs.length > 0) {
-    stack.push(subStrs.join(''));
-  }
-  while (operatorStack.length > 0) {
-    stack.push(operatorStack.pop());
-  }
-  return stack;
-};
+  return tokens;
+}
 
-const evalSubExpr = (subExpr, cellRender) => {
-  const [fl] = subExpr;
-  let expr = subExpr;
-  if (fl === '"') {
-    return subExpr.substring(1);
-  }
-  let ret = 1;
-  if (fl === '-') {
-    expr = subExpr.substring(1);
-    ret = -1;
-  }
-  if (expr[0] >= '0' && expr[0] <= '9') {
-    return ret * Number(expr);
-  }
-  const [x, y] = expr2xy(expr);
-  return ret * cellRender(x, y);
-};
+function finite(value) {
+  const number = Number(value);
+  requirePreview(Number.isFinite(number));
+  return number;
+}
 
-// evaluate the suffix expression
-// srcStack: <= infixExprToSufixExpr
-// formulaMap: {'SUM': {}, ...}
-// cellRender: (x, y) => {}
-const evalSuffixExpr = (srcStack, formulaMap, cellRender, cellList) => {
-  const stack = [];
-  // console.log(':::::formulaMap:', formulaMap);
-  for (let i = 0; i < srcStack.length; i += 1) {
-    // console.log(':::>>>', srcStack[i]);
-    const expr = srcStack[i];
-    const fc = expr[0];
-    if (expr === '+') {
-      const top = stack.pop();
-      stack.push(numberCalc('+', stack.pop(), top));
-    } else if (expr === '-') {
-      if (stack.length === 1) {
-        const top = stack.pop();
-        stack.push(numberCalc('*', top, -1));
+function binary(op, left, right) {
+  const a = finite(left);
+  const b = finite(right);
+  switch (op) {
+    case '+': return finite(a + b);
+    case '-': return finite(a - b);
+    case '*': return finite(a * b);
+    case '/': return finite(a / b);
+    case '=': return a === b;
+    case '<>': return a !== b;
+    case '<': return a < b;
+    case '>': return a > b;
+    case '<=': return a <= b;
+    case '>=': return a >= b;
+    default: throw new Error('Unsupported operator');
+  }
+}
+
+function preview(cell, budget, depth) {
+  requirePreview(depth <= MAX_DEPTH);
+  const text = cell && typeof cell === 'object' ? cell.text ?? '' : cell ?? '';
+  if (typeof text !== 'string' || !text.startsWith('=') || cell?.sourceScalar?.text === text) return text;
+  const cached = cachedFormulaResult(cell);
+  if (cached !== undefined) return cached;
+  if (budget.paused) return text;
+  const tokens = tokenize(text, budget);
+  let index = 0;
+  function accept(token) {
+    if (tokens[index] !== token) return false;
+    index += 1;
+    return true;
+  }
+
+  function reference(c, r, level) {
+    const key = r + ':' + c;
+    requirePreview(level <= MAX_DEPTH && !budget.active.has(key)
+      && --budget.references >= 0 && --budget.operations >= 0);
+    budget.active.add(key);
+    const value = preview(budget.getCell(c, r), budget, level);
+    budget.active.delete(key);
+    if (typeof value === 'string') {
+      budget.characters -= value.length;
+      requirePreview(budget.characters >= 0);
+    }
+    return value;
+  }
+
+  function call(name, level) {
+    requirePreview(level <= MAX_DEPTH && Object.hasOwn(budget.formulas, name));
+    let count = 0;
+    let result;
+    const branches = [];
+    function add(value) {
+      requirePreview(--budget.operations >= 0);
+      count += 1;
+      switch (name) {
+        case 'AVERAGE':
+        case 'SUM': result = finite((result ?? 0) + finite(value)); break;
+        case 'MIN': result = Math.min(result ?? Infinity, finite(value)); break;
+        case 'MAX': result = Math.max(result ?? -Infinity, finite(value)); break;
+        case 'AND': result = (result ?? true) && Boolean(value); break;
+        case 'OR': result = (result ?? false) || Boolean(value); break;
+        case 'CONCAT':
+          result = (result ?? '') + String(value);
+          requirePreview(result.length <= MAX_TEXT);
+          break;
+        case 'IF':
+          requirePreview(count <= 3);
+          branches.push(value);
+          break;
+        default: throw new Error('Unsupported function');
+      }
+    }
+
+    do {
+      if (tokens[index + 1] === ':') {
+        requirePreview(name !== 'IF');
+        const { s, e, area } = spreadsheetRange(tokens[index] + ':' + tokens[index + 2]);
+        requirePreview(area <= budget.references && 2 * area <= budget.operations);
+        index += 3;
+        // Reduce ranges in place. Never expand them into addresses or arguments.
+        for (let r = s.r; r <= e.r; r += 1) {
+          for (let c = s.c; c <= e.c; c += 1) add(reference(c, r, level + 1));
+        }
       } else {
-        const top = stack.pop();
-        stack.push(numberCalc('-', stack.pop(), top));
+        add(expression(level));
       }
-    } else if (expr === '*') {
-      stack.push(numberCalc('*', stack.pop(), stack.pop()));
-    } else if (expr === '/') {
-      const top = stack.pop();
-      stack.push(numberCalc('/', stack.pop(), top));
-    } else if (fc === '=' || fc === '>' || fc === '<') {
-      let top = stack.pop();
-      if (!Number.isNaN(top)) top = Number(top);
-      let left = stack.pop();
-      if (!Number.isNaN(left)) left = Number(left);
-      let ret = false;
-      if (fc === '=') {
-        ret = (left === top);
-      } else if (expr === '>') {
-        ret = (left > top);
-      } else if (expr === '>=') {
-        ret = (left >= top);
-      } else if (expr === '<') {
-        ret = (left < top);
-      } else if (expr === '<=') {
-        ret = (left <= top);
-      }
-      stack.push(ret);
-    } else if (Array.isArray(expr)) {
-      const [formula, len] = expr;
-      const params = [];
-      for (let j = 0; j < len; j += 1) {
-        params.push(stack.pop());
-      }
-      const formulaRenderer = formulaMap[formula];
-      stack.push(formulaRenderer ? formulaRenderer.render(params.reverse()) : `#NAME?`);
+    } while (accept(','));
+    requirePreview(accept(')'));
+    if (name === 'IF') {
+      requirePreview(count === 3);
+      return budget.formulas.IF.render(branches);
+    }
+    return name === 'AVERAGE' ? result / count : result;
+  }
+
+  function expression(level, minimum = 1) {
+    requirePreview(level <= MAX_DEPTH && --budget.operations >= 0);
+    const token = tokens[index++];
+    requirePreview(token);
+    let value;
+    if (token === '(') {
+      value = expression(level + 1);
+      requirePreview(accept(')'));
+    } else if (token === '-' || token === '+') {
+      value = finite(expression(level + 1, 4)) * (token === '-' ? -1 : 1);
+    } else if (token.startsWith('"')) {
+      value = token.slice(1, -1).replace(/""/g, '"');
+    } else if (/^[\d.]/.test(token)) {
+      value = finite(token);
+    } else if (accept('(')) {
+      value = call(token.toUpperCase(), level + 1);
     } else {
-      if (cellList.includes(expr)) {
-        return 0;
-      }
-      if ((fc >= 'a' && fc <= 'z') || (fc >= 'A' && fc <= 'Z')) {
-        cellList.push(expr);
-      }
-      stack.push(evalSubExpr(expr, cellRender));
-      cellList.pop();
+      const { c, r } = spreadsheetAddress(token);
+      value = reference(c, r, level + 1);
     }
-    // console.log('stack:', stack);
+    while (precedence[tokens[index]] >= minimum) {
+      const operator = tokens[index++];
+      value = binary(operator, value, expression(level + 1, precedence[operator] + 1));
+    }
+    return value;
   }
-  return stack[0];
-};
 
-const cellRender = (src, formulaMap, getCellText, cellList = []) => {
-  if (src[0] === '=') {
-    const stack = infixExprToSuffixExpr(src.substring(1));
-    if (stack.length <= 0) return src;
-    return evalSuffixExpr(
-      stack,
-      formulaMap,
-      (x, y) => cellRender(getCellText(x, y), formulaMap, getCellText, cellList),
-      cellList,
-    );
+  const value = expression(depth);
+  requirePreview(index === tokens.length);
+  return value;
+}
+
+function render(cell, formulas, getCell, paused = false) {
+  try {
+    return preview(cell, {
+      formulas, getCell, paused, active: new Set(),
+      references: 1024, tokens: 512, operations: 4096, characters: MAX_TEXT,
+    }, 0);
+  } catch {
+    // Excel remains authoritative for malformed, unsupported or costly input.
+    return cell && typeof cell === 'object' ? cell.text ?? '' : cell ?? '';
   }
-  return src;
-};
+}
 
-export default {
-  render: cellRender,
-};
-export {
-  infixExprToSuffixExpr,
-};
+export default { render };

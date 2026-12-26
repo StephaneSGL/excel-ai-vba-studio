@@ -1,6 +1,7 @@
 /* global window, document */
 import { h } from './component/element';
 import DataProxy from './core/data_proxy';
+import { cachedFormulaResult } from './core/cell';
 import Sheet from './component/sheet';
 import Bottombar from './component/bottombar';
 import { cssPrefix } from './config';
@@ -111,7 +112,8 @@ export interface CellData {
     };
     style?: number;
     merge?: CellMerge;
-    /** Cached Excel result used when the embedded formula engine cannot evaluate a formula. */
+    /** Excel's cached result belongs only to the original formula. */
+    formulaSource?: string;
     formulaResult?: string | number | boolean;
     /** false 表示不可编辑（对应 Excel 锁定单元格） */
     editable?: boolean;
@@ -1133,7 +1135,7 @@ export class Spreadsheet {
             const row: string[] = [];
             for (let ci = range.sci; ci <= range.eci; ci += 1) {
                 const cell = this.data.getCell(ri, ci);
-                row.push(`${cell?.formulaResult ?? cell?.text ?? ''}`);
+                row.push(`${cachedFormulaResult(cell) ?? cell?.text ?? ''}`);
             }
             result.push(row);
         }

@@ -171,7 +171,7 @@ try {
   };
   const featureRichSource = [
     sheet('Instructions', { '0:0': { text: 'Old' } }, [], {
-      images: [{ id: 'existing-shape' }],
+      images: [{ id: 'existing-shape', anchor: { col: 0, row: 0, width: 64, height: 64 } }],
       pageSetup: { orientation: 'landscape' },
     }),
   ];
@@ -211,7 +211,7 @@ try {
         filters: [{ ci: 2, operator: 'in', value: ['Named Excel Tables'] }],
         sort: { ci: 2, order: 'asc' },
       },
-      images: [{ id: 'existing-instruction-image' }],
+      images: [{ id: 'existing-instruction-image', anchor: { col: 0, row: 0, width: 64, height: 64 } }],
     }),
     sheet('SalesOrders', {}, [], {
       autofilter: { ref: 'A1:G44', filters: [], sort: null },

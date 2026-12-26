@@ -192,11 +192,89 @@ export async function createPortableFile(
     }
 }
 
-/**
- * Linux staged save tied to the bytes last delivered by the host. Windows uses
- * its existing file writer so NTFS origin streams are not lost by a POSIX rename.
- * The recovery copy preserves the previous bytes even if a later writer races us.
- */
+function windowsIdentity(info: BigIntStats): string {
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n || !info.ino) {
+        throw new Error('Saving requires a regular file with a stable identity and no symbolic or hard links.');
+    }
+    return [info.dev, info.ino, info.birthtimeNs].join(':');
+}
+
+/** Snapshot ownership of the local file name independently from its contents. */
+export async function getWindowsSaveIdentity(filePath: string): Promise<string> {
+    const fullPath = resolve(filePath);
+    if (fullPath.slice(parse(fullPath).root.length).includes(':')) {
+        throw new Error('A named stream cannot be a spreadsheet destination.');
+    }
+    await localParent(fullPath);
+    const info = await fs.lstat(fullPath, { bigint: true });
+    const identity = windowsIdentity(info);
+    if (windowsIdentity(await fs.stat(fullPath, { bigint: true })) !== identity) {
+        throw new Error('Spreadsheet identity changed during inspection.');
+    }
+    return identity;
+}
+
+async function writeAndVerify(handle: FileHandle, bytes: Uint8Array): Promise<string> {
+    let offset = 0;
+    while (offset < bytes.byteLength) {
+        const { bytesWritten } = await handle.write(bytes, offset, bytes.byteLength - offset, offset);
+        if (!bytesWritten) throw new Error('Incomplete spreadsheet write.');
+        offset += bytesWritten;
+    }
+    await handle.truncate(bytes.byteLength);
+    await handle.sync();
+    const digest = hash(await readStable(handle));
+    if (digest !== hash(bytes)) throw new Error('Spreadsheet verification failed after writing.');
+    return digest;
+}
+
+// Keep the verified file handle throughout. Reopening the pathname for the
+// write could target a replacement. Updating only its default stream preserves
+// the original NTFS ACL and all named streams, including Zone.Identifier.
+export async function saveWindowsFile(
+    filePath: string, bytes: Uint8Array, expectedSha256: string,
+    identity: string | undefined, assertCurrent?: () => void,
+): Promise<string> {
+    validateBytes(bytes);
+    const fullPath = resolve(filePath);
+    if (!identity || await getWindowsSaveIdentity(fullPath) !== identity) {
+        throw new Error('Spreadsheet identity changed. Reload it before saving.');
+    }
+    const key = fullPath.toLowerCase();
+    if (pendingSaves.has(key)) throw new Error('A save is already in progress.');
+    const write = async () => {
+        // Never create or truncate through a pathname. Check the opened file
+        // against the pre-load device and file ID before reading or writing.
+        const handle = await fs.open(fullPath, constants.O_RDWR);
+        try {
+            const opened = await handle.stat({ bigint: true });
+            if (windowsIdentity(opened) !== identity) throw new Error('Spreadsheet replaced before save.');
+            const previous = await readStable(handle);
+            if (hash(previous) !== expectedSha256
+                || await getWindowsSaveIdentity(fullPath) !== identity
+                || !sameSourceState(opened, await handle.stat({ bigint: true }))) {
+                throw new Error('Spreadsheet changed since opening. Reload it before saving.');
+            }
+            assertCurrent?.();
+            try {
+                return await writeAndVerify(handle, bytes);
+            } catch (error) {
+                await writeAndVerify(handle, previous).catch(restoreError => {
+                    throw new AggregateError([error, restoreError], 'Write and recovery failed. Keep the editor open.');
+                });
+                throw error;
+            }
+        } finally {
+            await handle.close();
+        }
+    };
+    const operation = write();
+    pendingSaves.set(key, operation);
+    try { return await operation; }
+    finally { pendingSaves.delete(key); }
+}
+
+/** Linux staged save with a recovery copy of the previous workbook bytes. */
 export function savePortableFile(
     filePath: string,
     bytes: Uint8Array,

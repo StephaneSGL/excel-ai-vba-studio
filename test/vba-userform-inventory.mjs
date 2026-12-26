@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -29,6 +30,7 @@ const jsonPath = join(outputDirectory, 'workbook.json');
 const ownerMarker = '.excel-ai-vba-studio-owned';
 const ownerMarkerContent =
   'excel-ai-vba-studio:managed-export-directory:v1\n';
+const sha256 = file => createHash('sha256').update(readFileSync(file)).digest('hex');
 
 function markOwned(directory) {
   mkdirSync(directory, { recursive: true });
@@ -53,6 +55,8 @@ try {
       exporter,
       '-WorkbookPath',
       workbook,
+      '-ExpectedSourceSha256',
+      sha256(workbook),
       '-OutputPath',
       markdownPath,
       '-StorageRoot',
@@ -79,6 +83,11 @@ try {
   assert.equal(result.error, undefined, String(result.error));
   assert.equal(result.status, 0, String(result.stderr || result.stdout));
 
+  const receipt = JSON.parse(result.stdout.trim().split(/\r?\n/).at(-1));
+  assert.equal(receipt.sourceSha256, sha256(workbook));
+  assert.equal(receipt.includeVba, true);
+  assert.equal(receipt.markdownSha256, sha256(markdownPath));
+  assert.equal(receipt.jsonSha256, sha256(jsonPath));
   const exported = JSON.parse(readFileSync(jsonPath, 'utf8'));
   const userForms = exported.workbook?.vba?.userForms;
   assert.ok(Array.isArray(userForms), 'workbook.vba.userForms must be an array');

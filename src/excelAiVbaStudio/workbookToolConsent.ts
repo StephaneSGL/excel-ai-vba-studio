@@ -85,7 +85,7 @@ export class WorkbookToolConsent {
 		requireSaved(workbookUri);
 		const extension = path.extname(sourcePath).toLowerCase();
 		const read = this.kind === 'read';
-		const allowed = read ? ['.xlsx', '.xlsm', '.xls', '.xlsb'] : this.kind === 'module' ? ['.xlsx', '.xlsm', '.xlam']
+		const allowed = read ? ['.xlsx', '.xlsm'] : this.kind === 'module' ? ['.xlsx', '.xlsm', '.xlam']
 			: this.kind === 'vbaDesign' ? ['.xlsm'] : ['.xlsx', '.xlsm'];
 		if (!allowed.includes(extension)) throw new Error('Ce format ne permet pas cette demande IA.');
 		if (!read) await assertOoxmlPackageUnsignedForMutation(sourcePath);

@@ -113,7 +113,7 @@ try {
     const sharedMedia = { extension: 'png', buffer: Uint8Array.of(1, 2, 3) };
     const sharedBudget = new SpreadsheetBudget();
     sharedBudget.metadataSize(limits.stateCharacters - 4);
-    const image = { imageId: 0, range: { tl: { col: 0, row: 0 } } };
+    const image = { imageId: 0, range: { tl: { col: 0, row: 0 }, ext: { width: 64, height: 64 } } };
     assert.throws(() => api.readWorksheetImages({ getImages: () => [image, image] }, { getImage: () => sharedMedia }, sharedBudget), /editor limit/);
     assert.equal(encodings, 1, 'only first use fits; shared media does not bypass aggregate budget');
 } finally { globalThis.btoa = originalBtoa; }

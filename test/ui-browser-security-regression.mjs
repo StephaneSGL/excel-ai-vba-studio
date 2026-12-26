@@ -29,6 +29,7 @@ try {
         "export { default as Editor } from './src/react/view/excel/x-spreadsheet/component/editor.js';",
         "export * from './src/react/view/excel/x-spreadsheet/core/clipboard_html.js';",
         "export { default as DataProxy } from './src/react/view/excel/x-spreadsheet/core/data_proxy.js';",
+        "export { default as FormulaCell } from './src/react/view/excel/x-spreadsheet/core/cell.js';",
         "export { default as Font } from './src/react/view/excel/x-spreadsheet/component/toolbar/font.js';",
         "export { default as FontSize } from './src/react/view/excel/x-spreadsheet/component/toolbar/font_size.js';",
         "export { excelJsCellToStyle } from './src/react/view/excel/excel_styles.ts';",
@@ -89,6 +90,14 @@ try {
     clipboard.setData('text/plain', '\t'.repeat(16_384));
     checks.push(sheet.pasteFromText(clipboard.getData('text/plain')) === 'rejected',
       sheet.rows.getCell(0, 0).text === 'A');
+    const literal = { text: '=1+2', sourceScalar: { kind: 'string', text: '=1+2', value: '=1+2' } };
+    sheet.rows.setCell(0, 0, literal);
+    sheet.copyToSystemClipboard({ clipboardData: clipboard, preventDefault() {} });
+    const rich = new DOMParser().parseFromString(clipboard.getData('text/html'), 'text/html');
+    checks.push(clipboard.getData('text/plain') === "'=1+2", rich.querySelector('td')?.textContent === "'=1+2");
+    const preview = cell => UiSecurity.FormulaCell.render(cell, {}, () => '1');
+    checks.push(preview(literal) === '=1+2', preview('=1+2') === 3,
+      preview({ text: '=A1', formulaResult: 0 }) === 0, preview('="incomplete') === '="incomplete');
     const fontItem = new UiSecurity.Font();
     const fontSizeItem = new UiSecurity.FontSize();
     document.body.append(fontItem.el.el, fontSizeItem.el.el);

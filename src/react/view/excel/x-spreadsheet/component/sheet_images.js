@@ -1,6 +1,7 @@
 import { h } from './element';
 import { cssPrefix } from '../config';
 import { sheetImageDataUrl } from '../../excel_images';
+import { SpreadsheetBudget } from '../../spreadsheet_limits';
 import { mouseMoveUp } from './event';
 
 const RESIZE_HANDLES = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
@@ -221,6 +222,7 @@ export default class SheetImages {
   updatePositions(data = this.data) {
     if (!data) return;
     this.data = data;
+    new SpreadsheetBudget().images(this.items);
     for (let i = 0; i < this.items.length; i += 1) {
       const { wrapEl, anchor } = this.items[i];
       const rect = data.getImageDisplayRect(anchor);

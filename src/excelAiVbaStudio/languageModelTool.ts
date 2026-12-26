@@ -786,7 +786,7 @@ export function registerExcelAiVbaLanguageModelTool(
 	const readConsent = new WorkbookToolConsent(service, 'read');
 	const disclosure = (input: ToolInput) => ({
 		includeVba: input.includeVba === true, format: input.format === 'json' ? 'json' : 'markdown'
-	});
+	} as const);
 	const tool = {
 		async prepareInvocation(options: { input?: unknown }) {
 			const input = parseInput(options?.input);
@@ -801,11 +801,12 @@ export function registerExcelAiVbaLanguageModelTool(
 				throw new vscode.CancellationError();
 			}
 			const input = parseInput(options?.input);
-			const approval = await readConsent.authorize(input, disclosure(input), cancellationToken);
+			const scope = disclosure(input);
+			const approval = Object.freeze({ ...await readConsent.authorize(input, scope, cancellationToken), ...scope });
 			const workbookUri = approval.workbookUri;
 			const result = await service.exportWorkbook(workbookUri, {
 				open: false,
-				includeVba: input.includeVba === true,
+				includeVba: scope.includeVba,
 				requestedByTool: true,
 				readApproval: approval,
 				cancellationToken
@@ -817,10 +818,10 @@ export function registerExcelAiVbaLanguageModelTool(
 				throw new vscode.CancellationError();
 			}
 
-			await approval.assertUnchanged();
 			const text = await service.readExportedContext(
 				result,
-				input.format === 'json' ? 'json' : 'markdown'
+				scope.format,
+				approval
 			);
 			await approval.assertUnchanged();
 			const protectedText =
