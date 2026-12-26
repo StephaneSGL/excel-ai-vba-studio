@@ -23,7 +23,7 @@ enabling AccessVBOM or changing Office/registry settings.
 
 ## Local writes and storage
 
-The extension writes a workbook only after an explicit user save.
+The extension writes a workbook on save or when you approve a workbook modification.
 
 - `.xlsm` cell changes use the dedicated, targeted Excel writer.
 - permitted `.xlsm`/`.xlam` VBA source changes use the direct VBA writer.
@@ -69,7 +69,11 @@ Microsoft-account, and organization policies then apply.
 The extension does not upload a workbook or generated context to a remote
 service by itself.
 
-If the user explicitly invokes `#excelVbaWorkbook`, uses a VBA language-model
+The `#excelVbaWorkbook` tool asks for a fresh confirmation before sharing the
+selected context. The prompt shows the workbook path and whether the export
+includes VBA. Cancel to keep the context out of the tool response.
+
+If the user approves `#excelVbaWorkbook`, uses a VBA language-model
 tool, pastes an export into chat, or otherwise submits generated context to a
 VS Code AI feature, the selected AI/model provider receives that submitted
 content. Its privacy policy, retention rules, organization controls, and

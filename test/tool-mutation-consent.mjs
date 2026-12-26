@@ -6,10 +6,13 @@ import { join, resolve, relative, isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const root = resolve(import.meta.dirname, '..');
-const temporary = await mkdtemp(join(tmpdir(), 'tool-mutation-consent-'));
+const temporary = await realpath(await mkdtemp(join(tmpdir(), 'tool-mutation-consent-')));
 const uri = file => ({ fsPath: resolve(file), scheme: 'file', authority: '', toString() { return pathToFileURL(this.fsPath).href; } });
 const tools = new Map();
 const calls = [];
+const reads = [];
+let wrongResult = false;
+let duringRead;
 let active = uri(join(temporary, 'book.xlsm'));
 let decision = 'Appliquer cette modification';
 let duringConfirmation;
@@ -19,13 +22,21 @@ const workspace = { isTrusted: true, textDocuments: [], workspaceFolders: [{ uri
 const window = { tabGroups: { all: [] }, async showWarningMessage(_message, options) {
   modalCalls++;
   assert.equal(options.modal, true);
-  assert.ok(options.detail.includes(active.fsPath));
+  assert.ok(options.detail.includes(JSON.stringify(active.fsPath)));
   if (duringConfirmation) await duringConfirmation();
   return decision;
 } };
 const service = {
   getOutputChannel: () => ({ appendLine() {} }),
   resolveToolWorkbookUri: async input => input.workbookPath ? uri(input.workbookPath) : active,
+  async exportWorkbook(workbookUri, options) {
+    reads.push({ workbookUri, options });
+    return { workbookUri, includeVba: wrongResult ? !options.includeVba : options.includeVba };
+  },
+  async readExportedContext(result, format) {
+    await duringRead?.();
+    return format === 'json' ? '{"data":"approved"}' : 'approved';
+  },
   async writeVbaFromTool(...args) { calls.push(['module', ...args]); duringMutation?.(); return { targetWorkbookPath: args[0].fsPath, changed: true }; },
   async designVbaFromTool(...args) { calls.push(['vbaDesign', ...args]); duringMutation?.(); return { changed: true }; },
   async designWorkbookObjectsFromTool(...args) { calls.push(['workbookDesign', ...args]); duringMutation?.(); return { changed: true }; },
@@ -72,10 +83,44 @@ try {
     assert.equal((await design.prepareInvocation({ input: { operations: [{ kind: 'createUserForm', name: 'ExampleForm', caption: 'Example' }] } })).confirmationMessages, undefined);
     console.log('Baseline reproduced: VBA writes and UserForm designs lack mandatory confirmation; ordinary module reaches mutation service.');
   } else {
+    const reader = tools.get('excel_ai_vba_readWorkbook');
+    const read = { input: { workbookPath: active.fsPath, includeVba: false } };
+    const withVba = { input: { ...read.input, includeVba: true, format: 'json' } };
+    await assert.rejects(reader.invoke(read), /Préparez/);
+    const notice = await reader.prepareInvocation(read);
+    assert.ok(notice.confirmationMessages.message.includes(JSON.stringify(active.fsPath)));
+    assert.match(notice.confirmationMessages.message, /sans VBA/i);
+    assert.match(notice.confirmationMessages.message, /fournisseur/i);
+    await assert.rejects(reader.invoke(withVba), /Préparez/);
+    decision = undefined;
+    await assert.rejects(reader.invoke(read));
+    assert.equal(reads.length, 0);
+    decision = 'Partager ce contexte';
+    await assert.rejects(reader.invoke(read), /Préparez/);
+    const internal = { input: {} };
+    await reader.prepareInvocation(internal);
+    const plain = await reader.invoke(internal);
+    assert.match(plain.parts[0].value, /approved/);
+    assert.equal(reads.at(-1).options.includeVba, false);
+    workspace.workspaceFolders = [];
+    const detail = await reader.prepareInvocation(withVba);
+    assert.match(detail.confirmationMessages.message, /hors de/);
+    assert.match(detail.confirmationMessages.message, /avec VBA/i);
+    assert.deepEqual(JSON.parse((await reader.invoke(withVba)).parts[0].value).workbookExport, { data: 'approved' });
+    wrongResult = true;
+    await reader.prepareInvocation(read);
+    await assert.rejects(reader.invoke(read), /contexte/i);
+    wrongResult = false;
+    await reader.prepareInvocation(read);
+    duringRead = () => writeFile(active.fsPath, 'workbook changed during export');
+    await assert.rejects(reader.invoke(read), /changé/);
+    duringRead = undefined;
+    workspace.workspaceFolders = [{ uri: uri(temporary) }];
+    decision = 'Appliquer cette modification';
     await assert.rejects(write.invoke({ input }), /Préparez/);
     assert.equal(calls.length, 0);
     const prepared = await write.prepareInvocation({ input });
-    assert.ok(prepared.confirmationMessages.message.includes(active.fsPath));
+    assert.ok(prepared.confirmationMessages.message.includes(JSON.stringify(active.fsPath)));
     await write.invoke({ input });
     assert.equal(calls.length, 1);
     assert.equal(calls[0][5].workbookUri.fsPath, active.fsPath);
@@ -115,11 +160,18 @@ try {
     await assert.rejects(write.prepareInvocation({ input }), /approuvé/);
     workspace.isTrusted = true;
 
+    await write.prepareInvocation({ input });
+    workspace.workspaceFolders = [];
+    await assert.rejects(write.invoke({ input }), /changé/);
+    const external = await write.prepareInvocation({ input });
+    assert.match(external.confirmationMessages.message, /hors de/);
+    workspace.workspaceFolders = [{ uri: uri(temporary) }];
+
     active = uri(join(temporary, 'new.xlsx'));
     await writeFile(active.fsPath, 'xlsx original');
     const conversion = await write.prepareInvocation({ input });
     assert.match(conversion.confirmationMessages.message, /nouvelle copie XLSM/);
-    assert.ok(conversion.confirmationMessages.message.includes(join(temporary, 'new.xlsm')));
+    assert.ok(conversion.confirmationMessages.message.includes(JSON.stringify(join(temporary, 'new.xlsm'))));
     await write.invoke({ input });
     assert.equal(calls.at(-1)[5].targetPath, join(temporary, 'new.xlsm'));
     await write.prepareInvocation({ input });
@@ -170,7 +222,7 @@ try {
       duringMutation = undefined;
     }
 
-    console.log('Tool mutation consent passed: all three tools, exact payload/target/state, cancellation, replay, dirty/untrusted guards and XLSX-to-XLSM control.');
+    console.log('Workbook consent passed: read disclosure, all three mutation tools, exact payload/target/state, cancellation, replay, dirty/untrusted guards and XLSX-to-XLSM control.');
   }
 } finally {
   delete globalThis.__mutationTest;

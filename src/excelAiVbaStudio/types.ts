@@ -65,6 +65,7 @@ export interface ExportOptions {
 	includeVba?: boolean;
 	open?: boolean;
 	requestedByTool?: boolean;
+	readApproval?: { readonly workbookUri: vscode.Uri; assertUnchanged(): Promise<void> };
 	cancellationToken?: vscode.CancellationToken;
 }
 

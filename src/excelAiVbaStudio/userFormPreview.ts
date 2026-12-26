@@ -1,6 +1,7 @@
 import { randomBytes } from 'crypto';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { requestWebviewLaunch } from './webviewLaunch';
 
 interface UserFormNode {
 	type: string;
@@ -301,6 +302,7 @@ export async function showUserFormPreview(
 			retainContextWhenHidden: true
 		}
 	);
+	let disposed = false;
 	const receiver = panel.webview.onDidReceiveMessage(
 		async (message: unknown) => {
 			if (!message || typeof message !== 'object') {
@@ -308,19 +310,16 @@ export async function showUserFormPreview(
 			}
 			const type = (message as { type?: unknown }).type;
 			if (type === 'openExcel') {
-				await vscode.commands.executeCommand(
-					'excelAiVbaStudio.openExcel',
-					workbookUri
-				);
+				await requestWebviewLaunch(panel, workbookUri, 'excelAiVbaStudio.openExcel', () => !disposed);
 			} else if (type === 'openVbe') {
-				await vscode.commands.executeCommand(
-					'excelAiVbaStudio.openVbe',
-					workbookUri
-				);
+				await requestWebviewLaunch(panel, workbookUri, 'excelAiVbaStudio.openVbe', () => !disposed);
 			}
 		}
 	);
-	panel.onDidDispose(() => receiver.dispose());
+	panel.onDidDispose(() => {
+		disposed = true;
+		receiver.dispose();
+	});
 	panel.webview.html = previewHtml(
 		sourceUri.fsPath,
 		source,

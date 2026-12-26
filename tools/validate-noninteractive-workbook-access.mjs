@@ -17,12 +17,10 @@ assert.match(security, /export async function canonicalizeWorkbookUri/);
 assert.match(security, /await assertLocalDrive\(uri\.fsPath\)/);
 assert.match(security, /await fs\.promises\.realpath\(uri\.fsPath\)/);
 assert.match(security, /await assertLocalDrive\(canonicalPath\)/);
-assert.doesNotMatch(
-  security,
-  /confirmExactPath|authorizeWorkbookRead|isWorkbookInsideWorkspace|ALLOW_ONCE/,
-);
+const tools = readFileSync(resolve(root, 'src/excelAiVbaStudio/languageModelTool.ts'), 'utf8');
 assert.match(workbookService, /canonicalizeWorkbookUri/);
-assert.doesNotMatch(workbookService, /authorizeWorkbookRead/);
+assert.match(tools, /readConsent\.authorize\(input/);
+assert.match(workbookService, /readApproval\?\.assertUnchanged\(\)/);
 assert.equal(
   manifest.capabilities?.untrustedWorkspaces?.supported,
   false,
@@ -30,5 +28,5 @@ assert.equal(
 );
 
 console.log(
-  'Workbook access validation passed: no per-file prompt; canonical local-path and Workspace Trust checks remain.',
+  'Workbook access validation passed: AI read approval, canonical local-path and Workspace Trust checks remain.',
 );

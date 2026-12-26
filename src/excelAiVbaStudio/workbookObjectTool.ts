@@ -41,7 +41,7 @@ import {
 	type WorkbookObjectDesignToolInput
 } from './types';
 import type { ExcelAiVbaWorkbookService } from './workbookService';
-import { ToolMutationConsent } from './toolMutationConsent';
+import { WorkbookToolConsent } from './workbookToolConsent';
 
 const MAX_OPERATIONS = 100;
 const MAX_SERIES = 255;
@@ -691,7 +691,7 @@ export function registerWorkbookObjectLanguageModelTool(
 ): void {
 	const runtime = vscode as typeof vscode & LanguageModelConstructors & { lm?: LanguageModelApi };
 	if (!runtime.lm?.registerTool) return;
-	const consent = new ToolMutationConsent(service, 'workbookDesign');
+	const consent = new WorkbookToolConsent(service, 'workbookDesign');
 	const tool = {
 		async prepareInvocation(options: { input?: unknown }) {
 			const input = parseWorkbookObjectToolInput(options?.input);

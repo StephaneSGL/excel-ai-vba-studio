@@ -69,7 +69,7 @@ assert.equal(leading.sheets[0].rows.len, 4);
 assert.equal(leading.sheets[0].rows[2].cells[0].text, 'name');
 const emptyFields = await reader.readCSV(encode(','.repeat(1000)));
 assert.equal(emptyFields.sheets[0].cols.len, 1001);
-assert.equal(Object.keys(emptyFields.sheets[0].rows).length, 1, 'empty fields stay sparse');
+assert.deepEqual(Object.keys(emptyFields.sheets[0].rows[0].cells), ['0', '1000'], 'only the outer empty fields need storage');
 await assert.rejects(reader.readCSV(encode(','.repeat(limits.columns))), /editor limit/);
 await assert.rejects(reader.readCSV(encode('\t'.repeat(limits.columns))), /editor limit/);
 await assert.rejects(reader.readCSV(encode(','.repeat(499) + '\n' + (','.repeat(499) + '\n').repeat(500))), /editor limit/);

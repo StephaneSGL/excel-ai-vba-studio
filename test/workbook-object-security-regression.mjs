@@ -23,7 +23,7 @@ const [
   read('src/provider/handlers/officeContent.ts'),
   read('src/provider/officeViewerProvider.ts'),
   read('src/excelAiVbaStudio/workbookObjectTool.ts'),
-  read('src/excelAiVbaStudio/toolMutationConsent.ts'),
+  read('src/excelAiVbaStudio/workbookToolConsent.ts'),
   read('src/react/view/excel/native_edit_diff.ts'),
   read('src/react/view/excel/chart-ooxml-reader.ts'),
   read('scripts/office-ai-apply-edits.ps1'),
@@ -66,7 +66,7 @@ assert.ok(
   'virtual Office files must be size-checked before the provider reads them into memory',
 );
 
-assert.match(objectTool, /new ToolMutationConsent\(service, 'workbookDesign'\)/);
+assert.match(objectTool, /new WorkbookToolConsent\(service, 'workbookDesign'\)/);
 assert.match(objectTool, /consent\.prepare\(input/);
 assert.match(objectTool, /consent\.authorize\(input/);
 assert.match(mutationConsent, /confirmationMessages/);

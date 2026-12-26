@@ -14,7 +14,7 @@ let changeFile;
 let changeDocument;
 const nativeCalls = [];
 const notices = [];
-const state = { open: undefined, blockNative: undefined, disposedWatcher: 0, disposedDocument: 0 };
+const state = { open: undefined, blockNative: undefined, disposedWatcher: 0, disposedDocument: 0, hostSaves: [] };
 globalThis.__webviewBoundary = { state, uri, nativeCalls, notices, sourceHash,
   receive: fn => { receiveMessage = fn; },
   dispose: fn => { disposePanel = fn; },
@@ -31,7 +31,12 @@ export class CancellationTokenSource {
   dispose() {}
 }
 export const Uri = { file: test.uri };
+export class TabInputCustom {
+  constructor(uri) { this.uri = uri; this.viewType = 'excelAiVbaStudio.officeViewer'; }
+}
 export const workspace = {
+  save: async uri => { test.state.hostSaves.push(['save', uri.toString()]); return uri; },
+  saveAs: async uri => { test.state.hostSaves.push(['saveAs', uri.toString()]); return uri; },
   getWorkspaceFolder: () => undefined,
   createFileSystemWatcher: () => ({
     onDidChange: test.watch,
@@ -39,10 +44,16 @@ export const workspace = {
   }),
   onDidChangeTextDocument: fn => { test.document(fn); return { dispose() { test.state.disposedDocument += 1; } }; },
 };
-export const commands = { executeCommand: async () => {} };
+export const commands = { executeCommand: async command => {
+  if (command.startsWith('workbench.action.files.save')) test.state.hostSaves.push([command]);
+} };
 export const window = {
+  tabGroups: { activeTabGroup: { get activeTab() { return { input: new TabInputCustom(test.state.activeUri) }; } } },
   showErrorMessage: async value => test.notices.push(value),
-  showWarningMessage: async value => test.notices.push(value),
+  showWarningMessage: async (value, options, action) => {
+    test.notices.push(value);
+    if (options?.modal) return test.state.confirm?.(options, action);
+  },
   createOutputChannel: () => ({ show() {}, appendLine() {} }),
 };
 `;
@@ -141,11 +152,54 @@ try {
   await common.call('init');
   const generation = state.open.nativeLoadGeneration;
   const nativePayload = { operations: [{ kind: 'cell', sheet: 'Synthetic', address: 'A1', value: 'synthetic' }], expectedWorkbookSha256: sourceHash, nativeLoadGeneration: generation };
+  await common.call('saveNative', nativePayload);
+  assert.equal(nativeCalls.length, 0, 'a loaded snapshot alone does not authorize saving');
+  common.panel.active = true;
+  state.activeUri = uri('native.xlsm');
+  await common.call('requestHostSave');
+  assert.deepEqual(state.hostSaves, [], 'an active webview cannot issue its own save authorization');
+  state.confirm = (options, action) => {
+    assert.ok(options.detail.includes(state.activeUri.toString()));
+    return action;
+  };
+  await common.call('requestHostSave');
+  await common.call('requestHostSaveAs');
+  assert.deepEqual(state.hostSaves, [['save', state.activeUri.toString()], ['saveAs', state.activeUri.toString()]]);
+  state.confirm = (_options, action) => { state.activeUri = uri('unrelated.xlsx'); return action; };
+  await common.call('requestHostSave');
+  assert.equal(state.hostSaves.length, 2, 'an editor switch during confirmation cancels the command');
+  state.confirm = undefined;
   const forgedSave = session.save().catch(error => error);
   const forgedId = common.events.at(-1).payload.requestId;
   await common.call('saveNative', { ...nativePayload, requestId: forgedId, expectedWorkbookSha256: 'b'.repeat(64) });
   assert.ok(await forgedSave instanceof Error);
   assert.equal(nativeCalls.length, 0, 'webview cannot replace the trusted source snapshot hash');
+  const delayedTimer = session.save().catch(error => error);
+  const delayedId = common.events.at(-1).payload.requestId;
+  assert.notEqual(delayedId, forgedId);
+  const now = Date.now;
+  try {
+    const late = now() + 120_001;
+    Date.now = () => late;
+    await common.call('saveNative', { ...nativePayload, requestId: delayedId });
+  } finally { Date.now = now; }
+  assert.match((await delayedTimer).message, /timed out|expired/i);
+  assert.equal(nativeCalls.length, 0, 'the deadline holds even if the timer callback has not run yet');
+  let releaseReload;
+  state.blockReadOnly = new Promise(resolve => { releaseReload = resolve; });
+  const reload = session.revert();
+  await new Promise(resolve => setImmediate(resolve));
+  const beforeReloadSave = common.events.length;
+  try {
+    await assert.rejects(session.save(), /snapshot|loading/i);
+    await assert.rejects(session.saveAs(uri('copy.xlsx')), /snapshot|loading/i);
+    assert.equal(common.events.length, beforeReloadSave, 'a reload cannot issue requests against a previous snapshot');
+  } finally {
+    releaseReload();
+    await reload;
+    state.blockReadOnly = undefined;
+  }
+  nativePayload.nativeLoadGeneration = state.open.nativeLoadGeneration;
   let releaseNative;
   state.blockNative = new Promise(resolve => { releaseNative = resolve; });
   const saveResult = session.save();

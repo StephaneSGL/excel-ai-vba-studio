@@ -26,7 +26,7 @@ function uri(name) {
   return { scheme: 'file', authority: '', fsPath: path.resolve(name), toString() { return `file://${this.fsPath}`; } };
 }
 
-async function scenario({ activeIsTarget = false, cleanFirst = false, initiallyDirty = true, behavior = 'save' } = {}) {
+async function scenario({ activeIsTarget = false, cleanFirst = false, initiallyDirty = true, behavior = 'save', allowSave = true } = {}) {
   const target = uri('/synthetic/Target.xlsm');
   const other = uri('/synthetic/Other.bas');
   const targetTab = { input: { uri: target }, isDirty: initiallyDirty };
@@ -58,7 +58,7 @@ async function scenario({ activeIsTarget = false, cleanFirst = false, initiallyD
   vm.runInContext(executable, context);
   const instance = new context.Service();
   instance.outputChannel = { appendLine() {} };
-  const ok = await instance.ensureActiveWorkbookIsSaved(target);
+  const ok = await instance.ensureActiveWorkbookIsSaved(target, allowSave);
   return { ok, saves, warnings, targetTab, otherTab, target, other };
 }
 
@@ -66,6 +66,14 @@ const control = await scenario({ activeIsTarget: true });
 assert.equal(control.ok, true);
 assert.deepEqual(control.saves, [control.target.fsPath]);
 assert.equal(control.otherTab.isDirty, true);
+
+const dirtyRead = await scenario({ allowSave: false });
+assert.equal(dirtyRead.ok, false);
+assert.deepEqual(dirtyRead.saves, []);
+assert.equal(dirtyRead.targetTab.isDirty, true);
+const cleanRead = await scenario({ allowSave: false, initiallyDirty: false });
+assert.equal(cleanRead.ok, true);
+assert.deepEqual(cleanRead.saves, []);
 
 const background = await scenario();
 assert.deepEqual(background.saves, [background.target.fsPath], 'A pre-save must never save the active, unrelated VBA source');
@@ -87,4 +95,4 @@ for (const behavior of ['throw', 'cancel', 'wrong-result', 'closed', 'still-dirt
   assert.deepEqual(result.saves, [result.target.fsPath]);
 }
 
-console.log('Workbook target-save regression checks passed (9 scenarios).');
+console.log('Workbook target-save regression checks passed (11 scenarios).');

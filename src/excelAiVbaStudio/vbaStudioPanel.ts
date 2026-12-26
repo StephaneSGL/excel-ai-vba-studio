@@ -21,6 +21,7 @@ import {
 	VbaInteractionGraph
 } from './vbaInteractionGraph';
 import { VbaWritebackService } from './vbaWritebackService';
+import { requestWebviewLaunch } from './webviewLaunch';
 
 type ComponentKind =
 	| 'document'
@@ -885,15 +886,17 @@ export class VbaStudioPanel implements vscode.Disposable {
 				await this.setUserFormEvent(message, session);
 				return;
 			case 'openExcel':
-				if (this.currentContext) {
-					await this.openExcel(this.currentContext.workbookUri, false);
-				}
+			case 'openVbe': {
+				const panel = this.panel;
+				if (!panel) return;
+				await requestWebviewLaunch(
+					panel, session.context.workbookUri,
+					type === 'openExcel' ? 'excelAiVbaStudio.openExcel' : 'excelAiVbaStudio.openVbe',
+					() => this.panel === panel && this.isCurrentContext(session),
+					this.openExcel
+				);
 				return;
-			case 'openVbe':
-				if (this.currentContext) {
-					await this.openExcel(this.currentContext.workbookUri, true);
-				}
-				return;
+			}
 		}
 	}
 

@@ -29,13 +29,13 @@ const laterHash = 'b'.repeat(64);
 const sourceText = 'Sub Example()\nEnd Sub';
 const uri = extension => ({ fsPath: path.resolve(`/synthetic/Book.${extension}`), scheme: 'file', authority: '' });
 
-async function exercise(route, { stale = false, wrongTarget = false, cancelAt, committedCancellation = false, refreshFailure = false, sourceUpdateFailure = false } = {}) {
+async function exercise(route, { stale = false, wrongTarget = false, wrongExport = false, cancelAt, committedCancellation = false, refreshFailure = false, sourceUpdateFailure = false } = {}) {
   const workbookUri = uri(route === 'bootstrap' ? 'xlsx' : 'xlsm');
   const calls = [];
   const token = { isCancellationRequested: false };
   const writes = [];
   const stopAtNative = new Error('captured native request');
-  const exportContext = { workbookUri, paths: { vbaDirectory: '/synthetic/export/vba', outputDirectory: '/synthetic/export' } };
+  const exportContext = { workbookUri: wrongExport ? uri('other.xlsm') : workbookUri, paths: { vbaDirectory: '/synthetic/export/vba', outputDirectory: '/synthetic/export' } };
   let checks = 0;
   let nativeFinished = false;
   const authorization = {
@@ -133,7 +133,7 @@ async function exercise(route, { stale = false, wrongTarget = false, cancelAt, c
     }
     return;
   }
-  if (stale || wrongTarget) {
+  if (stale || wrongTarget || wrongExport) {
     await assert.rejects(run(), stale ? /stale authorized/ : /cible/);
     assert.equal(calls.length, 0, `${route} must reject before native mutation`);
     assert.equal(writes.length, 0, `${route} must reject before generated source/request writes`);
@@ -165,6 +165,8 @@ for (const route of ['module', 'bootstrap', 'designer', 'objects']) {
   if (route === 'module' || route === 'designer') await exercise(route, { cancelAt: 'export' });
 }
 
+await exercise('module', { wrongExport: true });
+await exercise('designer', { wrongExport: true });
 await exercise('module', { sourceUpdateFailure: true });
 
 for (const route of ['bootstrap', 'designer']) {
@@ -174,7 +176,7 @@ for (const route of ['bootstrap', 'designer']) {
 
 // A queued write must compare the latest baseline inside the queue, not one
 // captured before an earlier transaction changed the workbook.
-for (const queueCase of ['normal', 'changed', 'canceled']) {
+for (const queueCase of ['normal', 'changed', 'canceled', 'stale-cache']) {
   const changedWhileQueued = queueCase === 'changed';
   const token = { isCancellationRequested: false };
   const requests = [];
@@ -192,6 +194,10 @@ for (const queueCase of ['normal', 'changed', 'canceled']) {
   vm.runInContext(writebackCode, context);
   const instance = new context.VbaWritebackService();
   instance.baselines = new Map([[key, baseline]]);
+  if (queueCase === 'stale-cache') {
+    baseline.workbookSha256 = laterHash;
+    instance.prepare = async () => { baseline.workbookSha256 = approvedHash; };
+  }
   instance.workbookKey = value => value;
   instance.outputChannel = { appendLine() {} };
   instance.enqueue = async (_key, action) => {
@@ -216,4 +222,4 @@ for (const queueCase of ['normal', 'changed', 'canceled']) {
   }
 }
 
-console.log('Tool mutation service boundary checks passed (26 scenarios; native/PowerShell boundaries simulated).');
+console.log('Tool mutation service boundary checks passed (29 scenarios; native/PowerShell boundaries simulated).');

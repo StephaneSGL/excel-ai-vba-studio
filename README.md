@@ -79,6 +79,11 @@ Local Linux saves stage the replacement, preserve the source ownership, permissi
 - A read-only **Enterprise Security Center** classifies the selected workbook as restricted, managed, standard, or unknown and explains file, macro/VBA, ActiveX, Protected View, Trusted Location, signature, EFS/OOXML package encryption, Microsoft 365 Cloud Policy, Windows policy, Intune/MDM, and local Microsoft Purview signals.
 - No extension telemetry and no API key management by the extension.
 
+Before `#excelVbaWorkbook` shares a workbook with the calling AI model, the
+extension asks you to review the full path, workspace scope, format and VBA
+selection. Each request requires a new decision. An AI request cannot save
+pending workbook edits. Save them yourself before retrying.
+
 AI mutation tools require confirmation of the exact workbook and operation. The
 confirmation names the source, destination and affected VBA component or workbook
 objects; an XLSX-to-XLSM request explicitly shows the new sibling file. Each
@@ -290,6 +295,7 @@ Microsoft references: [Cloud Policy for Microsoft 365 Apps](https://learn.micros
 
 | Version | Summary |
 | --- | --- |
+| `0.7.0` Preview | Adds portable Linux and Windows editing, workbook-specific AI approvals, and bounded imports and saves. |
 | `0.6.0` | Adds native editable Excel tables and charts, including multiple disjoint same-column tables and the complete published `XlChartType` catalog. It also adds a read-only Enterprise Security Center with explicit policy provenance and fail-closed workbook capability levels. |
 | `0.5.1` | Fixes worksheet button verification after Excel normalizes `OnAction` casing and keeps raw export JSON out of progress notifications. |
 | `0.5.0` | Adds the visual UserForm canvas, native form/control inventory, control positioning and property updates, plus bounded complex VBA event assignment for Copilot and the visual editor. |

@@ -147,6 +147,29 @@ const csvMessage = messages.at(-1);
 assert.equal(csvMessage[0], 'saveAs');
 const csvPayload = csvMessage[1].content;
 assert.match(new TextDecoder().decode(Uint8Array.from(csvPayload)), /"a,b",ordinary\n"line\nbreak",/);
+// Both save paths use SheetJS's rectangular range, including empty outer fields.
+for (const [ext, source, expected = source] of [
+    ['csv', ',A,\n,B,'],
+    ['tsv', '\tA\t\n\tB\t'],
+    ['csv', ',,,'],
+    ['tsv', '\t\t'],
+    ['csv', ',left,\n,right,,,\n,end', ',left,,,\n,right,,,\n,end,,,'],
+    ['tsv', '\t\n\tvalue\t\n\t', '\t\t\n\tvalue\t\n\t\t'],
+]) {
+    const parsed = await api.loadSheets(new TextEncoder().encode(source).buffer, ext);
+    const grid = { getData: () => parsed.sheets };
+    await api.export_xlsx(grid, ext, 'utf8', undefined, parsed.csvDelimiter);
+    await api.exportSaveAs(grid, ext, 'utf8', parsed.csvDelimiter);
+    const saved = messages.slice(-2);
+    assert.deepEqual(saved.map(([event]) => event), ['save', 'saveAs']);
+    for (const [event, payload] of saved) {
+        assert.equal(new TextDecoder().decode(Uint8Array.from(payload.content)), expected, `${event} ${ext} bounds`);
+    }
+}
+const wide = await api.readCSV(new TextEncoder().encode(','.repeat(1000) + '\n,'.repeat(2000)).buffer);
+const previousMessages = messages.length;
+await assert.rejects(api.exportSaveAs({ getData: () => wide.sheets }, 'csv'), /dense export area/);
+assert.equal(messages.length, previousMessages, 'an oversized empty rectangle cannot be serialized');
 const roundtrip = await api.readExcel((await api.buildExcelWorkbookBuffer(plain)).buffer);
 assert.equal(roundtrip.sheets[0].rows[0].cells[0].text, 'a,b');
 

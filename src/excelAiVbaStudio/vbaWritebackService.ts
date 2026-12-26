@@ -290,7 +290,10 @@ export class VbaWritebackService implements vscode.Disposable {
 		}
 		await assertNoReparsePointChain(sourcePath, context.paths.vbaDirectory);
 		const key = this.workbookKey(workbookPath);
-		if (!this.baselines.has(key)) {
+		// A new tool export can follow a designer or object transaction. Refresh
+		// the cached modules, but still enforce the approved hash inside the queue.
+		const cached = this.baselines.get(key);
+		if (!cached || (expectedWorkbookSha256 && cached.workbookSha256 !== expectedWorkbookSha256)) {
 			await this.prepare(context);
 		}
 

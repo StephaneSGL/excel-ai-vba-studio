@@ -168,13 +168,10 @@ implements vscode.CustomEditorProvider<OfficeCustomDocument> {
 		}
 
 		const webview = webviewPanel.webview;
-		const folderPath = vscode.Uri.joinPath(uri, '..');
 		webview.options = {
 			enableScripts: true,
-			localResourceRoots: [
-				...getReactWebviewResourceRoots(this.context),
-				folderPath,
-			],
+			// Workbook bytes arrive through the host's bounded open message.
+			localResourceRoots: getReactWebviewResourceRoots(this.context),
 		};
 
 		const handler = Handler.bind(webviewPanel, uri);

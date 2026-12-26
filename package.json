@@ -2,7 +2,7 @@
   "name": "excel-ai-vba-studio",
   "displayName": "Excel AI & VBA Studio",
   "description": "Edit portable spreadsheets in VS Code on Linux and Windows, with native Excel and VBA tools on Windows.",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "publisher": "steph-tools",
   "preview": true,
   "license": "SEE LICENSE IN LICENSE",
@@ -157,8 +157,8 @@
         "toolReferenceName": "excelVbaWorkbook",
         "canBeReferencedInPrompt": true,
         "icon": "$(table)",
-        "userDescription": "Lit localement un classeur Excel et fournit ses valeurs, formules, métadonnées et, si autorisé, son contexte VBA.",
-        "modelDescription": "Utilise cet outil pour inspecter un classeur Excel local. Il produit un contexte Markdown ou JSON borné, sans clé API et sans télémétrie. Le code VBA est inclus uniquement lorsque Microsoft Excel autorise explicitement l’accès programmatique au projet VBA.",
+        "userDescription": "Demande votre accord avant de transmettre au modèle IA les données du classeur et, sur demande, le code VBA.",
+        "modelDescription": "Utilise cet outil pour inspecter un classeur Excel local après accord explicite de la personne qui utilise VS Code. Il produit un contexte Markdown ou JSON borné, sans clé API et sans télémétrie. Le code VBA est inclus uniquement lorsque Microsoft Excel autorise explicitement l’accès programmatique au projet VBA.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -1855,7 +1855,7 @@
     "validate:vba-designer": "node tools/validate-vba-designer.mjs",
     "validate:enterprise-security": "node tools/validate-enterprise-security.mjs",
     "test:package-signatures": "node test/package-signature-lock.mjs",
-    "test:security-remediations": "node test/ooxml-namespace-security-regression.mjs && node test/clipboard-html-security-regression.mjs && node test/run-native-zip-budget-regression.mjs && node test/editor-text-security-regression.mjs && node test/tool-mutation-consent.mjs && node test/workbook-target-save.mjs && node test/tool-mutation-service.mjs && node test/spreadsheet-resource-limits.mjs && node test/spreadsheet-expansion-security.mjs && node test/cfb-resource-limits.mjs && node test/mutation-dispatch-cancellation.mjs && node test/vba-studio-context-security.mjs && node test/webview-host-boundary-regression.mjs",
+    "test:security-remediations": "node test/ooxml-namespace-security-regression.mjs && node test/clipboard-html-security-regression.mjs && node test/run-native-zip-budget-regression.mjs && node test/editor-text-security-regression.mjs && node test/tool-mutation-consent.mjs && node test/workbook-target-save.mjs && node test/tool-mutation-service.mjs && node test/spreadsheet-resource-limits.mjs && node test/spreadsheet-expansion-security.mjs && node test/cfb-resource-limits.mjs && node test/mutation-dispatch-cancellation.mjs && node test/vba-studio-context-security.mjs && node test/webview-host-boundary-regression.mjs && node test/webview-launch-consent.mjs && node test/workbook-resource-roots.mjs",
     "test:xlm-preflight": "node test/xlm-automation-preflight.mjs",
     "test:codeql-security": "node test/codeql-http-security-regression.mjs && node test/codeql-ui-core-security-regression.mjs && node test/pretty-data-security-regression.mjs",
     "test:vba-bootstrap": "node test/vba-bootstrap-integration.mjs",
