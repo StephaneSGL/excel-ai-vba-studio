@@ -116,7 +116,7 @@ try {
     }
     const originalAppend = document.body.appendChild;
     document.body.appendChild = function (node) {
-      checks.push(node.querySelectorAll('style,script,img,iframe,object,svg,math,[onerror],[onclick],[src]').length === 0,
+      checks.push(node.querySelectorAll('style,script,img,iframe,object,svg,math,a,[href],[onerror],[onclick],[src]').length === 0,
         node.querySelectorAll('[style*="position"],[style*="background-image"]').length === 0);
       return originalAppend.call(this, node);
     };
@@ -129,6 +129,13 @@ try {
       const merged = UiSecurity.parseHtmlClipboard('<table><tr><td rowspan="2" colspan="2">merged</td><td>right</td></tr><tr><td>below</td></tr></table>');
       checks.push(merged.height === 2, merged.width === 3, merged.merges.length === 1,
         merged.rows[1][2].text === 'below');
+      const labels = UiSecurity.parseHtmlClipboard(
+        '<table><tr><td><a href="https://invalid.test/" onclick="globalThis.injected=true" style="color:red">'
+        + '<strong>Quarterly &amp; annual</strong><br>report<style>ignored</style></a></td>'
+        + '<td><code>H<sub>2</sub>O</code> (m<sup>2</sup>)</td></tr></table>',
+      );
+      checks.push(labels.rows[0][0].text === 'Quarterly & annual\nreport',
+        labels.rows[0][1].text === 'H2O (m2)', labels.width === 2);
     } finally {
       document.body.appendChild = originalAppend;
     }

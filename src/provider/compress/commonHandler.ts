@@ -8,6 +8,7 @@ import {
 import { getPlatformCapabilities, NATIVE_EXCEL_UNAVAILABLE_MESSAGE, PORTABLE_PRESERVATION_MESSAGE } from '@/common/platformCapabilities';
 import { createPortableFile, savePortableFile } from '@/provider/portableFileSave';
 import { parseSafeExternalUri } from '@/common/webviewUri';
+import { requestWebviewLaunch } from '@/excelAiVbaStudio/webviewLaunch';
 import { applyNativeExcelEdits } from '@/provider/nativeExcelBridge';
 import {
     assertExistingUriOoxmlPackageUnsignedForMutation,
@@ -28,6 +29,7 @@ import { Uri, workspace } from 'vscode';
 
 const fileSaveTimes: Record<string, number> = {};
 const INTERNAL_SAVE_CHANGE_WINDOW_MS = 1500;
+const SAVE_RESPONSE_TIMEOUT_MS = 120_000;
 const MACRO_WRITE_BLOCKED_MESSAGE =
     'Protection VBA : les anciens classeurs .xls restent en lecture seule dans l’éditeur intégré afin de préserver leurs macros et données héritées. Ouvrez le fichier dans Microsoft Excel pour le modifier.';
 const NATIVE_BINARY_WRITE_BLOCKED_MESSAGE =
@@ -36,7 +38,9 @@ const SAVE_FORMATS = new Set(['xlsx', 'xlsm', 'xls', 'ods', 'csv', 'tsv']);
 
 interface SaveRequest {
     requestId: string;
+    expiresAt: number;
     loadVersion: number;
+    nativeGeneration: string | undefined;
     sourceSha256: string | undefined;
     destination?: Uri;
     promise: Promise<void>;
@@ -203,6 +207,16 @@ export function handleCommonEvent(
 
     const runNativeCommand = (command: string, argument: unknown = uri) => {
         if (!nativeExcel) throw new Error(NATIVE_EXCEL_UNAVAILABLE_MESSAGE);
+        if (command === 'excelAiVbaStudio.openExcel' || command === 'excelAiVbaStudio.openVbe') {
+            const version = loadVersion;
+            return requestWebviewLaunch(handler.panel, uri, command, () => {
+                if (disposed || version !== loadVersion || !loadedSourceSha256) return false;
+                const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+                return input instanceof vscode.TabInputCustom &&
+                    input.viewType === 'excelAiVbaStudio.officeViewer' &&
+                    input.uri.toString() === uri.toString();
+            });
+        }
         return vscode.commands.executeCommand(command, argument);
     };
 
@@ -222,10 +236,11 @@ export function handleCommonEvent(
             if (disposed) return;
             failPendingSave(new Error('Save cancelled because the spreadsheet is reloading.'));
             loadVersion += 1;
+            loadedSourceSha256 = undefined;
+            nativeLoadGeneration = undefined;
             await refreshReadOnlyState();
             if (disposed) return;
             if (isVirtualUri(uri)) {
-                nativeLoadGeneration = undefined;
                 loadedSourceSha256 = await emitVirtualOfficeOpen(handler, uri, {
                     backupSheets: restoredSheets,
                     backupSourceSha256: restoredSourceSha256,
@@ -269,8 +284,13 @@ export function handleCommonEvent(
     };
 
     const assertCurrentSave = (request: SaveRequest): void => {
+        // The event loop may deliver a response before a delayed timeout callback.
+        if (Date.now() >= request.expiresAt) {
+            throw new Error('Spreadsheet save authorization expired.');
+        }
         if (!isPendingSave(request) || request.cancellation.token.isCancellationRequested
-            || request.loadVersion !== loadVersion) {
+            || request.loadVersion !== loadVersion || request.nativeGeneration !== nativeLoadGeneration
+            || !request.sourceSha256 || request.sourceSha256 !== loadedSourceSha256) {
             throw new Error('Spreadsheet save was cancelled or its loaded version changed.');
         }
     };
@@ -279,8 +299,8 @@ export function handleCommonEvent(
         const request = saveAs ? pendingSaveAs : pendingSave;
         if (!request || disposed || activeSave || !payload || typeof payload !== 'object'
             || (payload as { requestId?: unknown }).requestId !== request.requestId) return undefined;
-        // This deadline covers the renderer response. Once a write starts, its
-        // own transaction must finish (or fail) before reporting its outcome.
+        // Claim the nonce synchronously before any await. The deadline is also
+        // checked at dispatch, but never interrupts an already started write.
         clearTimeout(request.timer);
         activeSave = request;
         request.completion = new Promise(resolve => { request.finish = resolve; });
@@ -313,12 +333,13 @@ export function handleCommonEvent(
         });
         const request: SaveRequest = {
             requestId: randomUUID(), loadVersion, sourceSha256: loadedSourceSha256,
+            expiresAt: Date.now() + SAVE_RESPONSE_TIMEOUT_MS, nativeGeneration: nativeLoadGeneration,
             destination, promise, resolve: resolveRequest, reject: rejectRequest,
             cancellation: new vscode.CancellationTokenSource(),
             timer: setTimeout(() => {
                 failPendingSave(new Error('Timed out while waiting for the spreadsheet save.'), request);
                 handler.emit('writeBlocked', { requestId: request.requestId, message: 'Spreadsheet save timed out.' });
-            }, 120_000),
+            }, SAVE_RESPONSE_TIMEOUT_MS),
         };
         request.cancellationSubscription = cancellation?.onCancellationRequested(() => {
             request.cancellation.cancel();
@@ -337,6 +358,7 @@ export function handleCommonEvent(
         if (pendingSave) return pendingSave.promise;
         if (disposed || activeSave) return Promise.reject(new Error('The spreadsheet editor is closed or a previous save is finishing.'));
         if (pendingSaveAs) return Promise.reject(new Error('A Save As operation is already running.'));
+        if (!loadedSourceSha256) return Promise.reject(new Error('Spreadsheet source snapshot is not available.'));
         const request = createSaveRequest(undefined, cancellation);
         pendingSave = request;
         handler.emit('requestSave', { requestId: request.requestId });
@@ -352,6 +374,7 @@ export function handleCommonEvent(
         }
         if (disposed || activeSave) return Promise.reject(new Error('The spreadsheet editor is closed or a previous save is finishing.'));
         if (pendingSave) return Promise.reject(new Error('A save operation is already running.'));
+        if (!loadedSourceSha256) return Promise.reject(new Error('Spreadsheet source snapshot is not available.'));
         const request = createSaveRequest(destination, cancellation);
         pendingSaveAs = request;
         handler.emit('requestSaveAs', {
@@ -390,11 +413,11 @@ export function handleCommonEvent(
         return promise;
     };
 
-    const executeForActiveDocument = async (command: string): Promise<void> => {
+    const assertActiveDocument = (): void => {
         const activeTab = vscode.window.tabGroups.activeTabGroup.activeTab;
         const input = activeTab?.input;
         if (
-            !handler.panel.active ||
+            disposed || !handler.panel.active ||
             !(input instanceof vscode.TabInputCustom) ||
             input.viewType !== 'excelAiVbaStudio.officeViewer' ||
             input.uri.toString() !== uri.toString()
@@ -403,7 +426,34 @@ export function handleCommonEvent(
                 'Save refused because this spreadsheet is no longer the active editor.'
             );
         }
-        await vscode.commands.executeCommand(command);
+    };
+
+    // A renderer message is not a trusted save gesture. Save As already has a
+    // host file picker. VS Code's own Save command enters requestSave directly.
+    let confirmingSave = false;
+    const requestEditorSave = async (saveAs: boolean): Promise<void> => {
+        if (confirmingSave || pendingSave || pendingSaveAs || !loadedSourceSha256) return;
+        assertActiveDocument();
+        if (saveAs) {
+            await workspace.saveAs(uri);
+            return;
+        }
+        const version = loadVersion;
+        const hash = loadedSourceSha256;
+        const save = 'Enregistrer';
+        confirmingSave = true;
+        try {
+            const choice = await vscode.window.showWarningMessage(
+                'Enregistrer les modifications de ce classeur ?',
+                { modal: true, detail: uri.toString() },
+                save
+            );
+            if (choice !== save || version !== loadVersion || hash !== loadedSourceSha256) return;
+            assertActiveDocument();
+            await workspace.save(uri);
+        } finally {
+            confirmingSave = false;
+        }
     };
 
     const sessionRegistration = lifecycle?.registerSession({
@@ -453,9 +503,8 @@ export function handleCommonEvent(
                 );
                 if (choice === reload) {
                     try {
-                        await executeForActiveDocument(
-                            'workbench.action.files.revert'
-                        );
+                        assertActiveDocument();
+                        await vscode.commands.executeCommand('workbench.action.files.revert');
                     } catch (error) {
                         void vscode.window.showWarningMessage(
                             error instanceof Error
@@ -735,7 +784,7 @@ export function handleCommonEvent(
         })
         .on('requestHostSave', async () => {
             try {
-                await executeForActiveDocument('workbench.action.files.save');
+                await requestEditorSave(false);
             } catch (error) {
                 handler.emit('writeBlocked', {
                     message:
@@ -747,7 +796,7 @@ export function handleCommonEvent(
         })
         .on('requestHostSaveAs', async () => {
             try {
-                await executeForActiveDocument('workbench.action.files.saveAs');
+                await requestEditorSave(true);
             } catch (error) {
                 handler.emit('writeBlocked', {
                     message:

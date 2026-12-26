@@ -52,6 +52,7 @@ import {
 } from './excel_protection';
 import type {
     CellData,
+    RowData,
     SheetCommentData,
     SheetConditionalFormatting,
     SheetData,
@@ -785,18 +786,30 @@ const loadCsv = async (buffer: ArrayBuffer): Promise<ExcelData> => {
     if (buffer.byteLength > SPREADSHEET_LIMITS.decodedCharacters * 3) spreadsheetLimit('delimited input bytes');
     const csvStr = decodeCsvBuffer(buffer);
     if (!csvStr) return emptySheet;
-    const processedRows: RowMap = {};
+    const processedRows: Record<number, RowData> = {};
     const widthSample: string[][] = [];
+    let widestRow = 0;
+    let width = 0;
     const parsed = parseBoundedDelimited(csvStr, (row, index) => {
         if (index < MAX_ROWS_TO_CHECK) widthSample.push(row);
         const cells: Record<number, CellData> = {};
         for (let column = 0; column < row.length; column += 1) {
-            // Empty fields count toward the budget and dimensions, but do not
-            // need a separate object in the sparse grid.
             if (row[column] !== '') cells[column] = { text: row[column] };
+        }
+        // SheetJS and the dense export guard derive bounds from stored cells.
+        // Keep at most three empty fields, all counted by the parser.
+        if (row.length > width) {
+            if (width === 0) cells[0] ??= { text: '' };
+            width = row.length;
+            widestRow = index;
         }
         if (Object.keys(cells).length) processedRows[index] = { cells };
     });
+    if (width > 0) {
+        const widest = processedRows[widestRow] ??= { cells: {} };
+        widest.cells[width - 1] ??= { text: '' };
+        processedRows[parsed.rowCount - 1] ??= { cells: { 0: { text: '' } } };
+    }
     return {
         maxCols: Math.max(maxCols, parsed.columnCount),
         maxLength: parsed.rowCount,

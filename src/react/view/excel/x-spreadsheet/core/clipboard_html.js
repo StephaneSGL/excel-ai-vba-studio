@@ -154,7 +154,12 @@ function styleFromCell(cell) {
   return Object.keys(style).length > 0 ? style : null;
 }
 
-function collectCellText(root) {
+const CLIPBOARD_LABEL_TAGS = new Set(['A', 'CODE', 'SMALL', 'SUB', 'SUP', 'INS', 'MARK']);
+const CLIPBOARD_INLINE_TAGS = [
+  'SPAN', 'B', 'STRONG', 'I', 'EM', 'U', 'S', 'STRIKE', 'DEL', 'BR', 'FONT',
+];
+
+function collectCellText(root, inlineOnly = false) {
   let text = '';
   const pending = [root];
   while (pending.length > 0) {
@@ -164,6 +169,8 @@ function collectCellText(root) {
       continue;
     }
     if (node.nodeType !== 1) continue;
+    if (inlineOnly && (node.namespaceURI !== 'http://www.w3.org/1999/xhtml'
+      || (!CLIPBOARD_LABEL_TAGS.has(node.tagName) && !CLIPBOARD_INLINE_TAGS.includes(node.tagName)))) continue;
     if (node.tagName === 'BR') {
       text += '\n';
       continue;
@@ -448,7 +455,7 @@ export function parseHtmlClipboardTable(
 
 const CLIPBOARD_TABLE_TAGS = new Set([
   'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH',
-  'SPAN', 'DIV', 'P', 'B', 'STRONG', 'I', 'EM', 'U', 'S', 'STRIKE', 'DEL', 'BR', 'FONT',
+  'DIV', 'P', ...CLIPBOARD_INLINE_TAGS,
 ]);
 
 const CLIPBOARD_STYLE_PROPERTIES = [
@@ -476,6 +483,9 @@ function sanitizeClipboardTable(table) {
     for (const child of source.childNodes) {
       if (child.nodeType === 3) {
         target.appendChild(document.createTextNode(child.nodeValue || ''));
+      } else if (child.nodeType === 1 && CLIPBOARD_LABEL_TAGS.has(child.tagName)) {
+        // Keep visible labels as text only, without URLs, attributes or styles.
+        target.appendChild(document.createTextNode(collectCellText(child, true)));
       } else if (child.nodeType === 1 && CLIPBOARD_TABLE_TAGS.has(child.tagName)
         && child.namespaceURI === 'http://www.w3.org/1999/xhtml') {
         const copy = document.createElement(child.tagName.toLowerCase());

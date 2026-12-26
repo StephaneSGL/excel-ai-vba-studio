@@ -15,7 +15,7 @@ import {
 } from './types';
 import { ExcelAiVbaWorkbookService } from './workbookService';
 import { registerWorkbookObjectLanguageModelTool } from './workbookObjectTool';
-import { ToolMutationConsent } from './toolMutationConsent';
+import { WorkbookToolConsent } from './workbookToolConsent';
 
 const MAX_TOOL_CONTEXT_BYTES = 4 * 1024 * 1024;
 const MAX_VBA_SOURCE_CHARACTERS = 2_000_000;
@@ -816,15 +816,14 @@ export function registerExcelAiVbaLanguageModelTool(
 		return;
 	}
 
+	const readConsent = new WorkbookToolConsent(service, 'read');
+	const disclosure = (input: ToolInput) => ({
+		includeVba: input.includeVba === true, format: input.format === 'json' ? 'json' : 'markdown'
+	});
 	const tool = {
 		async prepareInvocation(options: { input?: unknown }) {
 			const input = parseInput(options?.input);
-			const requestedPath = input.workbookPath?.trim();
-			return {
-				invocationMessage: requestedPath
-					? `Lecture locale demandée pour ${path.basename(requestedPath)}`
-					: 'Lecture locale du classeur Excel actif ou de l’espace de travail'
-			};
+			return readConsent.prepare(input, disclosure(input));
 		},
 
 		async invoke(
@@ -835,32 +834,28 @@ export function registerExcelAiVbaLanguageModelTool(
 				throw new vscode.CancellationError();
 			}
 			const input = parseInput(options?.input);
-			const workbookUri = await service.resolveToolWorkbookUri(input);
-			if (!workbookUri) {
-				throw new Error(
-					'Aucun classeur Excel local n’est actif et l’espace de travail n’en contient pas un unique.'
-				);
-			}
-
-			// exportWorkbook performs canonicalization, local-drive checks and
-			// explicit confirmations for outside-workspace and VBA reads.
+			const approval = await readConsent.authorize(input, disclosure(input), cancellationToken);
+			const workbookUri = approval.workbookUri;
 			const result = await service.exportWorkbook(workbookUri, {
 				open: false,
 				includeVba: input.includeVba === true,
 				requestedByTool: true,
+				readApproval: approval,
 				cancellationToken
 			});
-			if (!result) {
-				throw new Error('La lecture du classeur n’a produit aucun contexte.');
+			if (!result || result.workbookUri.fsPath !== workbookUri.fsPath || result.includeVba !== (input.includeVba === true)) {
+				throw new Error('Le contexte ne correspond pas à la lecture autorisée.');
 			}
 			if (cancellationToken?.isCancellationRequested) {
 				throw new vscode.CancellationError();
 			}
 
+			await approval.assertUnchanged();
 			const text = await service.readExportedContext(
 				result,
 				input.format === 'json' ? 'json' : 'markdown'
 			);
+			await approval.assertUnchanged();
 			const protectedText =
 				input.format === 'json'
 					? JSON.stringify({
@@ -887,8 +882,8 @@ export function registerExcelAiVbaLanguageModelTool(
 		}
 	};
 
-	const writeConsent = new ToolMutationConsent(service, 'module');
-	const designConsent = new ToolMutationConsent(service, 'vbaDesign');
+	const writeConsent = new WorkbookToolConsent(service, 'module');
+	const designConsent = new WorkbookToolConsent(service, 'vbaDesign');
 	const writeTool = {
 		async prepareInvocation(options: { input?: unknown }) {
 			const input = parseWriteInput(options?.input);

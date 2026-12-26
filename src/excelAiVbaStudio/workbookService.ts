@@ -1,4 +1,4 @@
-import type { ToolMutationAuthorization } from './toolMutationConsent';
+import type { ToolMutationAuthorization } from './workbookToolConsent';
 import { createHash, randomUUID } from 'crypto';
 import { execFile, spawn } from 'child_process';
 import * as fs from 'fs';
@@ -461,7 +461,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		await authorization?.assertUnchanged();
 		assertNotManagedBackupPath(canonicalUri.fsPath);
 		await assertOoxmlPackageUnsignedForMutation(canonicalUri.fsPath);
-		if (!(await this.ensureActiveWorkbookIsSaved(canonicalUri))) {
+		if (!(await this.ensureActiveWorkbookIsSaved(canonicalUri, !authorization))) {
 			throw new Error(
 				'Le classeur contient des modifications non enregistrées et ne peut pas recevoir de code VBA.'
 			);
@@ -495,6 +495,9 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
 		if (!contextResult) {
 			throw new Error('Le projet VBA n’a pas pu être préparé.');
+		}
+		if (contextResult.workbookUri.fsPath !== canonicalUri.fsPath) {
+			throw new Error('Le contexte VBA ne correspond pas à la cible confirmée.');
 		}
 		const writeResult = await this.applyVbaSource(
 			contextResult,
@@ -530,7 +533,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		await authorization?.assertUnchanged();
 		assertNotManagedBackupPath(canonicalUri.fsPath);
 		await assertOoxmlPackageUnsignedForMutation(canonicalUri.fsPath);
-		if (!(await this.ensureActiveWorkbookIsSaved(canonicalUri))) {
+		if (!(await this.ensureActiveWorkbookIsSaved(canonicalUri, !authorization))) {
 			throw new Error(
 				'Le classeur contient des modifications non enregistrées et ne peut pas recevoir de composants visuels VBA.'
 			);
@@ -554,6 +557,9 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
 		if (!contextResult) {
 			throw new Error('Le projet VBA n’a pas pu être préparé.');
+		}
+		if (contextResult.workbookUri.fsPath !== canonicalUri.fsPath) {
+			throw new Error('Le contexte VBA ne correspond pas à la cible confirmée.');
 		}
 
 		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
@@ -764,7 +770,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			);
 		}
 		await assertOoxmlPackageUnsignedForMutation(canonicalUri.fsPath);
-		if (!(await this.ensureActiveWorkbookIsSaved(canonicalUri))) {
+		if (!(await this.ensureActiveWorkbookIsSaved(canonicalUri, !authorization))) {
 			throw new Error(
 				'Le classeur contient des modifications non enregistrées et ne peut pas recevoir de tableaux ou graphiques natifs.'
 			);
@@ -1251,7 +1257,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		}
 	}
 
-	async getContextPaths(canonicalWorkbookUri: vscode.Uri): Promise<ExportPaths> {
+	async getContextPaths(canonicalWorkbookUri: vscode.Uri, dataOnly = false): Promise<ExportPaths> {
 		const { exportsRoot } = await this.ensureStorage();
 		const extension = path.extname(canonicalWorkbookUri.fsPath);
 		const baseName = safeFileStem(
@@ -1261,7 +1267,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			.update(canonicalWorkbookUri.fsPath.toLocaleLowerCase('en-US'))
 			.digest('hex')
 			.slice(0, 20);
-		const outputDirectory = path.join(exportsRoot, `${baseName}-${pathHash}`);
+		// A concurrent VBA export must never overwrite a data-only AI response.
+		const outputDirectory = path.join(exportsRoot, `${baseName}-${pathHash}${dataOnly ? '-data' : ''}`);
 		if (!pathIsInside(outputDirectory, exportsRoot)) {
 			throw new Error('Le dossier calculé sort de la zone d’export autorisée.');
 		}
@@ -1308,11 +1315,13 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		return matchingTab;
 	}
 
-	private async ensureActiveWorkbookIsSaved(workbookUri: vscode.Uri): Promise<boolean> {
+	private async ensureActiveWorkbookIsSaved(workbookUri: vscode.Uri, allowSave = true): Promise<boolean> {
 		const tab = this.findOpenTabForUri(workbookUri);
 		if (!tab?.isDirty) {
 			return true;
 		}
+
+		if (!allowSave) return false;
 
 		let savedTarget = false;
 		try {
@@ -1614,11 +1623,14 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			);
 			return undefined;
 		}
-		if (!canonicalUri || !(await this.ensureActiveWorkbookIsSaved(canonicalUri))) {
+		if (!canonicalUri || !(await this.ensureActiveWorkbookIsSaved(canonicalUri, !options.requestedByTool))) {
 			return undefined;
 		}
 
-		const paths = await this.getContextPaths(canonicalUri);
+		if (options.readApproval && options.readApproval.workbookUri.fsPath !== canonicalUri.fsPath) {
+			throw new Error('La cible de lecture a changé depuis la confirmation.');
+		}
+		const paths = await this.getContextPaths(canonicalUri, options.requestedByTool && !includeVba);
 		const exportKey = `${paths.outputDirectory}|${includeVba ? 'vba' : 'data'}`.toLocaleLowerCase(
 			'en-US'
 		);
@@ -1661,6 +1673,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 								: 'Lecture des valeurs, formules et métadonnées…'
 						});
 						try {
+							await options.readApproval?.assertUnchanged();
 							await this.runExporter(
 								paths,
 								settings,

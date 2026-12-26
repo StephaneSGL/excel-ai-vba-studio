@@ -9,7 +9,7 @@ import {
 } from './security';
 import type { ExcelAiVbaWorkbookService } from './workbookService';
 
-export type ToolMutationKind = 'module' | 'vbaDesign' | 'workbookDesign';
+type WorkbookToolKind = 'read' | 'module' | 'vbaDesign' | 'workbookDesign';
 export interface ToolMutationAuthorization {
 	readonly workbookUri: vscode.Uri;
 	readonly workbookSha256: string;
@@ -37,58 +37,59 @@ function requireSaved(uri: vscode.Uri): void {
 			const input = tab.input as Record<string, vscode.Uri> | undefined;
 			return tab.isDirty && ['uri', 'modified', 'original', 'result', 'base', 'input1', 'input2'].some(key => matches(input?.[key]));
 		}));
-	if (dirty) throw new Error('Enregistrez le classeur ciblé avant de confirmer une modification IA.');
+	if (dirty) throw new Error('Enregistrez le classeur ciblé avant de confirmer la demande IA.');
 }
 
 /** A preview is not consent. VS Code can auto-approve LM tools, so invoke also
  * requires a per-call modal decision, bound to the exact previewed operation.
  * Never persist consent or infer it from workbook/model text. */
-export class ToolMutationConsent {
+export class WorkbookToolConsent {
 	private readonly prepared = new Map<string, {
 		binding: string; expires: number; message: string;
 	}>();
 
-	constructor(private readonly service: ExcelAiVbaWorkbookService, private readonly kind: ToolMutationKind) {}
+	constructor(private readonly service: ExcelAiVbaWorkbookService, private readonly kind: WorkbookToolKind) {}
 
 	private async snapshot(input: { workbookPath?: string }, payload: unknown): Promise<{
 		authorization: ToolMutationAuthorization; binding: string; message: string;
 	}> {
-		if (!vscode.workspace.isTrusted) throw new Error('Un espace de travail approuvé est requis pour modifier un classeur.');
+		if (!vscode.workspace.isTrusted) throw new Error('Un espace de travail approuvé est requis pour accéder au classeur.');
 		const resolved = await this.service.resolveToolWorkbookUri(input);
-		if (!resolved) throw new Error('Aucun classeur local unique ne peut recevoir la modification.');
+		if (!resolved) throw new Error('Choisissez un classeur local unique.');
 		await assertNoReparsePointChain(resolved.fsPath);
 		const workbookUri = await canonicalizeWorkbookUri(resolved);
 		const sourcePath = workbookUri.fsPath;
 		assertNotManagedBackupPath(sourcePath);
 		requireSaved(workbookUri);
 		const extension = path.extname(sourcePath).toLowerCase();
-		const allowed = this.kind === 'module' ? ['.xlsx', '.xlsm', '.xlam']
+		const read = this.kind === 'read';
+		const allowed = read ? ['.xlsx', '.xlsm', '.xls', '.xlsb'] : this.kind === 'module' ? ['.xlsx', '.xlsm', '.xlam']
 			: this.kind === 'vbaDesign' ? ['.xlsm'] : ['.xlsx', '.xlsm'];
-		if (!allowed.includes(extension)) throw new Error('Ce format ne permet pas cette modification IA.');
-		await assertOoxmlPackageUnsignedForMutation(sourcePath);
+		if (!allowed.includes(extension)) throw new Error('Ce format ne permet pas cette demande IA.');
+		if (!read) await assertOoxmlPackageUnsignedForMutation(sourcePath);
 		const workbookSha256 = await hashWorkbook(sourcePath);
 		const targetPath = this.kind === 'module' && extension === '.xlsx'
 			? path.join(path.dirname(sourcePath), `${path.basename(sourcePath, path.extname(sourcePath))}.xlsm`)
 			: sourcePath;
 		const checkTarget = async () => {
+			if (targetPath === sourcePath) return;
 			await assertNoReparsePointChain(targetPath);
 			assertNotManagedBackupPath(targetPath);
-			if (targetPath !== sourcePath) {
-				try {
-					await fs.lstat(targetPath);
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-					throw error;
-				}
-				throw new Error('La copie XLSM cible existe déjà. Ciblez explicitement ce fichier pour le modifier.');
+			try {
+				await fs.lstat(targetPath);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+				throw error;
 			}
+			throw new Error('La copie XLSM cible existe déjà. Ciblez explicitement ce fichier pour le modifier.');
 		};
 		await checkTarget();
-		const insideWorkspace = (vscode.workspace.workspaceFolders ?? []).some(folder =>
+		const inWorkspace = () => (vscode.workspace.workspaceFolders ?? []).some(folder =>
 			folder.uri.scheme === 'file' && !folder.uri.authority && pathIsInside(sourcePath, folder.uri.fsPath));
-		const operation = payload as { componentFile?: string; source?: string; operations?: Array<Record<string, unknown> & { kind: string }> };
+		const insideWorkspace = inWorkspace();
+		const operation = payload as { includeVba?: boolean; format?: string; componentFile?: string; source?: string; operations?: Array<Record<string, unknown> & { kind: string }> };
 		const operationLabels = operation.operations?.map(item => {
-			const names = ['sheetName', 'name', 'userFormName', 'formName', 'controlName', 'eventName']
+			const names = ['sheetName', 'name', 'userFormName', 'formName', 'controlName', 'objectName', 'eventName', 'macroName']
 				.filter(key => typeof item[key] === 'string')
 				.map(key => `${key}=${JSON.stringify(item[key])}`);
 			for (const key of ['control', 'table', 'chart']) {
@@ -100,10 +101,15 @@ export class ToolMutationConsent {
 		const summary = this.kind === 'module'
 			? `Code VBA : ${JSON.stringify(operation.componentFile)} (${operation.source?.length ?? 0} caractères).`
 			: `${operationLabels?.length ?? 0} opération(s) :\n${operationLabels?.join('\n')}.`;
-		const binding = digest({ kind: this.kind, sourcePath, targetPath, workbookSha256, payload });
-		const message = [summary, `Source : ${JSON.stringify(sourcePath)}`, `Destination : ${JSON.stringify(targetPath)}`,
+		const binding = digest({ kind: this.kind, sourcePath, targetPath, insideWorkspace, workbookSha256, payload });
+		const scope = insideWorkspace ? 'Cible dans l’espace de travail.' : 'Attention : cible hors de l’espace de travail.';
+		const message = read ? [
+			`Classeur : ${JSON.stringify(sourcePath)}`, scope,
+			`Valeurs, formules et métadonnées ${operation.includeVba ? 'avec VBA (code et références)' : 'sans VBA'} au format ${operation.format}.`,
+			"Le modèle IA qui appelle cet outil recevra ces données. Son fournisseur peut les traiter à distance. Vérifiez le modèle sélectionné dans la conversation."
+		].join('\n\n') : [summary, `Source : ${JSON.stringify(sourcePath)}`, `Destination : ${JSON.stringify(targetPath)}`,
 			targetPath !== sourcePath ? 'Création d’une nouvelle copie XLSM ; le fichier XLSX original est conservé.' : 'Modification du classeur avec sauvegarde transactionnelle.',
-			insideWorkspace ? 'Cible dans l’espace de travail.' : 'Attention : cible hors de l’espace de travail.',
+			scope,
 			'Le code VBA peut s’exécuter plus tard dans Excel. Aucune macro n’est exécutée par cet outil.',
 			`Empreinte de la demande : ${binding}`].join('\n\n');
 		const authorization: ToolMutationAuthorization = {
@@ -113,13 +119,12 @@ export class ToolMutationConsent {
 				requireSaved(workbookUri);
 				await assertNoReparsePointChain(resolved.fsPath);
 				const current = await canonicalizeWorkbookUri(resolved);
-				if (current.fsPath !== sourcePath || await hashWorkbook(sourcePath) !== workbookSha256) {
+				if (current.fsPath !== sourcePath || inWorkspace() !== insideWorkspace || await hashWorkbook(sourcePath) !== workbookSha256) {
 					throw new Error('Le classeur a changé depuis la préparation. Relancez la demande pour confirmer son nouvel état.');
 				}
 				await checkTarget();
 			}
 		};
-		await authorization.assertUnchanged();
 		return { authorization, binding, message };
 	}
 
@@ -130,8 +135,8 @@ export class ToolMutationConsent {
 		if (this.prepared.size >= 32) this.prepared.delete(this.prepared.keys().next().value!);
 		this.prepared.set(digest({ input, payload }), { binding: snapshot.binding, message: snapshot.message, expires: now + 10 * 60_000 });
 		return {
-			invocationMessage: `Modification IA de ${path.basename(snapshot.authorization.targetPath)}`,
-			confirmationMessages: { title: 'Confirmer la modification du classeur', message: snapshot.message }
+			invocationMessage: `${this.kind === 'read' ? 'Lecture' : 'Modification'} IA de ${path.basename(snapshot.authorization.targetPath)}`,
+			confirmationMessages: { title: this.kind === 'read' ? 'Partager le contexte du classeur avec le modèle IA ?' : 'Confirmer la modification du classeur', message: snapshot.message }
 		};
 	}
 
@@ -140,15 +145,18 @@ export class ToolMutationConsent {
 		const prepared = this.prepared.get(key);
 		this.prepared.delete(key); // Single use, including cancellation and failed validation.
 		if (token?.isCancellationRequested) throw new vscode.CancellationError();
-		if (!prepared || prepared.expires < Date.now()) throw new Error('Préparez à nouveau cette modification avant de la confirmer.');
+		if (!prepared || prepared.expires < Date.now()) throw new Error('Préparez à nouveau cette demande avant de la confirmer.');
 		const current = await this.snapshot(input, payload);
 		if (current.binding !== prepared.binding) throw new Error('La cible ou la demande a changé depuis la préparation. Relancez la demande.');
 		if (token?.isCancellationRequested) throw new vscode.CancellationError();
+		const read = this.kind === 'read';
+		const allow = read ? 'Partager ce contexte' : 'Appliquer cette modification';
 		const choice = await vscode.window.showWarningMessage(
-			'Autoriser cette modification IA du classeur ?',
-			{ modal: true, detail: prepared.message }, 'Appliquer cette modification'
+			read ? 'Partager les données de ce classeur avec le modèle IA ?' : 'Autoriser cette modification IA du classeur ?',
+			{ modal: true, detail: prepared.message }, allow
 		);
-		if (choice !== 'Appliquer cette modification' || token?.isCancellationRequested) throw new vscode.CancellationError();
+		if (choice !== allow || token?.isCancellationRequested) throw new vscode.CancellationError();
+		if (prepared.expires < Date.now()) throw new Error('La confirmation a expiré. Relancez la demande.');
 		const authorization: ToolMutationAuthorization = {
 			...current.authorization,
 			async assertUnchanged() {
