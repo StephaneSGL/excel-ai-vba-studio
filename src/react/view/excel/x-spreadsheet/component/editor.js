@@ -77,7 +77,7 @@ function insertText({ target }, itxt) {
   target.setSelectionRange(selectionEnd + 1, selectionEnd + 1);
 
   this.inputText = ntxt;
-  this.textlineEl.html(ntxt);
+  this.textlineEl.el.textContent = ntxt;
   resetTextareaSize.call(this);
 }
 
@@ -132,7 +132,7 @@ function inputEventHandler(evt) {
           suggest.hide();
         }
       }
-      textlineEl.html(v);
+      textlineEl.el.textContent = v;
       resetTextareaSize.call(this);
       this.change('input', v);
     } else {
@@ -154,7 +154,7 @@ function inputEventHandler(evt) {
         suggest.hide();
       }
     }
-    textlineEl.html(v);
+    textlineEl.el.textContent = v;
     resetTextareaSize.call(this);
     this.change('input', v);
   }
@@ -174,7 +174,7 @@ function setText(text, position) {
   textEl.el.blur();
 
   textEl.val(text);
-  textlineEl.html(text);
+  textlineEl.el.textContent = text;
   setTextareaRange.call(this, position);
 }
 
@@ -208,7 +208,7 @@ function resetSuggestItems() {
 function updateEditorText(editor, text, position) {
   editor.inputText = text;
   editor.textEl.val(text);
-  editor.textlineEl.html(text);
+  editor.textlineEl.el.textContent = text;
   editor.textEl.el.focus();
   editor.textEl.el.setSelectionRange(position, position);
   resetTextareaSize.call(editor);
@@ -242,7 +242,7 @@ export default class Editor {
           .on('input', evt => inputEventHandler.call(this, evt))
           .on('paste.stop', () => { })
           .on('keydown', evt => keydownEventHandler.call(this, evt)),
-        this.textlineEl = h('div', 'textline'),
+        this.textlineEl = h('div', 'textline').css('white-space', 'pre-wrap'),
         this.suggest.el,
         this.datepicker.el,
       )
@@ -278,7 +278,7 @@ export default class Editor {
     this.setFormulaTargetActive(false);
     this.el.hide();
     this.textEl.val('');
-    this.textlineEl.html('');
+    this.textlineEl.el.textContent = '';
     resetSuggestItems.call(this);
     this.datepicker.hide();
   }
@@ -291,7 +291,7 @@ export default class Editor {
     this.setFormulaTargetActive(false);
     this.el.hide();
     this.textEl.val('');
-    this.textlineEl.html('');
+    this.textlineEl.el.textContent = '';
     resetSuggestItems.call(this);
     this.datepicker.hide();
   }

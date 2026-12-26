@@ -17,6 +17,7 @@ import type {
     SheetConditionalFormattingRule,
     SheetData,
 } from './x-spreadsheet/index';
+import { assertSpreadsheetState } from './spreadsheet_limits';
 
 type CellPosition = { row: number; column: number };
 
@@ -41,6 +42,7 @@ interface NativeEditSheetAdapter {
 }
 
 function cloneSheets(sheets: SheetData[]): SheetData[] {
+    assertSpreadsheetState(sheets);
     return JSON.parse(JSON.stringify(sheets)) as SheetData[];
 }
 
@@ -49,6 +51,8 @@ export function initializeNativeEditSheets(
     sourceSheets: SheetData[],
     restoredSheets: SheetData[] | null = null
 ): SheetData[] {
+    assertSpreadsheetState(sourceSheets);
+    if (restoredSheets) assertSpreadsheetState(restoredSheets);
     spreadsheet.loadData(sourceSheets);
     const baseline = cloneSheets(spreadsheet.getData());
     if (restoredSheets) {
@@ -556,6 +560,8 @@ export function buildNativeExcelEditPlan(
     beforeSheets: SheetData[],
     afterSheets: SheetData[]
 ): NativeExcelEditPlan {
+    assertSpreadsheetState(beforeSheets);
+    assertSpreadsheetState(afterSheets);
     const unsupportedChanges = new Set<string>();
     const beforeNames = beforeSheets.map(sheet => sheet.name ?? '');
     const afterNames = afterSheets.map(sheet => sheet.name ?? '');

@@ -1,3 +1,4 @@
+import type { ToolMutationAuthorization } from './toolMutationConsent';
 import { createHash, randomUUID } from 'crypto';
 import { execFile, spawn } from 'child_process';
 import * as fs from 'fs';
@@ -61,6 +62,8 @@ interface PowerShellRunOptions {
 	cancellationToken?: vscode.CancellationToken;
 	timeoutMs: number;
 	cleanupOwnedExcel: boolean;
+	/** Once dispatched, let an atomic mutation finish and report its real result. */
+	finishTransactionOnCancellation?: boolean;
 }
 
 interface OwnedExcelProcessIdentity {
@@ -349,8 +352,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		this.vbaStudioPanel = new VbaStudioPanel(
 			this.outputChannel,
 			this.vbaWritebackService,
-			(workbookUri, operations) =>
-				this.designVbaFromTool(workbookUri, operations),
+			(workbookUri, operations, cancellationToken) =>
+				this.designVbaFromTool(workbookUri, operations, cancellationToken),
 			async (workbookUri, showVbe) => {
 				await this.openExcel(workbookUri, showVbe);
 			}
@@ -386,8 +389,12 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		context: ExportContext,
 		file: string,
 		source: string,
-		persistSourceFile = false
+		persistSourceFile = false,
+		authorization?: ToolMutationAuthorization,
+		cancellationToken?: vscode.CancellationToken
 	): Promise<VbaWritebackResult> {
+		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
+		await authorization?.assertUnchanged();
 		const sourcePath = path.join(context.paths.vbaDirectory, path.basename(file));
 		if (
 			path.basename(file) !== file ||
@@ -408,6 +415,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 				}
 				throw error;
 			});
+		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
 		if (persistSourceFile && !sourceExists) {
 			if (path.extname(file).toLocaleLowerCase('en-US') === '.frm') {
 				throw new Error(
@@ -423,10 +431,17 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		const result = await this.vbaWritebackService.applySource(
 			context,
 			file,
-			source
+			source,
+			authorization?.workbookSha256,
+			cancellationToken
 		);
 		if (persistSourceFile && sourceExists) {
-			await fs.promises.writeFile(sourcePath, source, 'utf8');
+			try {
+				await fs.promises.writeFile(sourcePath, source, 'utf8');
+			} catch {
+				result.contextRefreshWarning = 'Le classeur est enregistré. La copie locale du module n’a pas pu être actualisée ; réexportez le projet VBA.';
+				this.outputChannel.appendLine(`[vba write-back] ${result.contextRefreshWarning}`);
+			}
 		}
 		return result;
 	}
@@ -435,12 +450,15 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		workbookUri: vscode.Uri,
 		file: string,
 		source: string,
-		cancellationToken?: vscode.CancellationToken
+		cancellationToken?: vscode.CancellationToken,
+		authorization?: ToolMutationAuthorization
 	): Promise<VbaToolWriteResult> {
 		if (cancellationToken?.isCancellationRequested) {
 			throw new vscode.CancellationError();
 		}
 		const canonicalUri = await canonicalizeWorkbookUri(workbookUri);
+		if (authorization && authorization.workbookUri.fsPath !== canonicalUri.fsPath) throw new Error('La cible ne correspond pas à la confirmation IA.');
+		await authorization?.assertUnchanged();
 		assertNotManagedBackupPath(canonicalUri.fsPath);
 		await assertOoxmlPackageUnsignedForMutation(canonicalUri.fsPath);
 		if (!(await this.ensureActiveWorkbookIsSaved(canonicalUri))) {
@@ -449,6 +467,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			);
 		}
 
+		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
 		const workbookExtension = path
 			.extname(canonicalUri.fsPath)
 			.toLocaleLowerCase('en-US');
@@ -457,7 +476,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 				canonicalUri,
 				file,
 				source,
-				cancellationToken
+				cancellationToken,
+				authorization
 			);
 		}
 		if (workbookExtension !== '.xlsm' && workbookExtension !== '.xlam') {
@@ -472,6 +492,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			requestedByTool: true,
 			cancellationToken
 		});
+		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
 		if (!contextResult) {
 			throw new Error('Le projet VBA n’a pas pu être préparé.');
 		}
@@ -479,7 +500,9 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			contextResult,
 			file,
 			source,
-			true
+			true,
+			authorization,
+			cancellationToken
 		);
 		return {
 			targetWorkbookPath: canonicalUri.fsPath,
@@ -488,19 +511,23 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			changed: writeResult.changed,
 			modifiedModules: writeResult.modifiedModules,
 			workbookSha256: writeResult.workbookSha256,
-			backupPath: writeResult.backupPath
+			backupPath: writeResult.backupPath,
+			contextRefreshWarning: writeResult.contextRefreshWarning
 		};
 	}
 
 	async designVbaFromTool(
 		workbookUri: vscode.Uri,
 		operations: VbaDesignToolInput['operations'],
-		cancellationToken?: vscode.CancellationToken
+		cancellationToken?: vscode.CancellationToken,
+		authorization?: ToolMutationAuthorization
 	): Promise<VbaDesignToolResult> {
 		if (cancellationToken?.isCancellationRequested) {
 			throw new vscode.CancellationError();
 		}
 		const canonicalUri = await canonicalizeWorkbookUri(workbookUri);
+		if (authorization && authorization.workbookUri.fsPath !== canonicalUri.fsPath) throw new Error('La cible ne correspond pas à la confirmation IA.');
+		await authorization?.assertUnchanged();
 		assertNotManagedBackupPath(canonicalUri.fsPath);
 		await assertOoxmlPackageUnsignedForMutation(canonicalUri.fsPath);
 		if (!(await this.ensureActiveWorkbookIsSaved(canonicalUri))) {
@@ -508,6 +535,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 				'Le classeur contient des modifications non enregistrées et ne peut pas recevoir de composants visuels VBA.'
 			);
 		}
+		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
 		if (
 			path.extname(canonicalUri.fsPath).toLocaleLowerCase('en-US') !==
 			'.xlsm'
@@ -523,11 +551,14 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			requestedByTool: true,
 			cancellationToken
 		});
+		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
 		if (!contextResult) {
 			throw new Error('Le projet VBA n’a pas pu être préparé.');
 		}
 
-		const expectedWorkbookSha256 = await hashFileSha256(canonicalUri.fsPath);
+		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
+		await authorization?.assertUnchanged();
+		const expectedWorkbookSha256 = authorization?.workbookSha256 ?? await hashFileSha256(canonicalUri.fsPath);
 		await assertOoxmlPackageUnsignedForMutation(canonicalUri.fsPath);
 		const { exportsRoot } = await this.ensureStorage();
 		const requestDirectory = await assertOwnedDirectory(
@@ -560,6 +591,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			path.join('bin', 'win32-x64', 'excel-ai-vba-writeback.exe')
 		);
 		await fs.promises.access(helperPath, fs.constants.R_OK);
+		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
 		await fs.promises.writeFile(requestPath, requestJson, {
 			encoding: 'utf8',
 			flag: 'wx'
@@ -578,7 +610,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 				{
 					cancellationToken,
 					timeoutMs: VBA_DESIGN_TIMEOUT_MS,
-					cleanupOwnedExcel: true
+					cleanupOwnedExcel: true,
+					finishTransactionOnCancellation: true
 				}
 			);
 			if (processResult.code !== 0) {
@@ -664,16 +697,17 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 				);
 			}
 
-			const refreshedContext = await this.exportWorkbook(canonicalUri, {
-				open: false,
-				includeVba: true,
-				requestedByTool: true,
-				cancellationToken
-			});
-			if (!refreshedContext) {
-				throw new Error(
-					'Le classeur modifié existe, mais son contexte VBA n’a pas pu être actualisé.'
-				);
+			let contextRefreshWarning: string | undefined;
+			try {
+				const refreshedContext = await this.exportWorkbook(canonicalUri, {
+					open: false, includeVba: true, requestedByTool: true
+				});
+				if (!refreshedContext) throw new Error('Contexte VBA indisponible.');
+			} catch {
+				// The verified transaction has committed. A failed refresh must not
+				// turn it into an apparent cancellation/failed write and invite retries.
+				contextRefreshWarning = 'Le classeur est enregistré. Rechargez le projet pour actualiser le contexte VBA.';
+				this.outputChannel.appendLine(`[vba designer] ${contextRefreshWarning}`);
 			}
 
 			return {
@@ -693,7 +727,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 				backupPath,
 				macrosExecuted: false,
 				accessVbomChanged: false,
-				designerVerified: true
+				designerVerified: true,
+				contextRefreshWarning
 			};
 		} finally {
 			await fs.promises.unlink(requestPath).catch(error => {
@@ -709,13 +744,17 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 	async designWorkbookObjectsFromTool(
 		workbookUri: vscode.Uri,
 		operations: WorkbookObjectDesignToolInput['operations'],
-		cancellationToken?: vscode.CancellationToken
+		cancellationToken?: vscode.CancellationToken,
+		authorization?: ToolMutationAuthorization
 	): Promise<WorkbookObjectDesignToolResult> {
 		if (cancellationToken?.isCancellationRequested) {
 			throw new vscode.CancellationError();
 		}
 		const canonicalUri = await canonicalizeWorkbookUri(workbookUri);
+		if (authorization && authorization.workbookUri.fsPath !== canonicalUri.fsPath) throw new Error('La cible ne correspond pas à la confirmation IA.');
+		await authorization?.assertUnchanged();
 		assertNotManagedBackupPath(canonicalUri.fsPath);
+		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
 		const workbookExtension = path
 			.extname(canonicalUri.fsPath)
 			.toLocaleLowerCase('en-US');
@@ -731,7 +770,9 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			);
 		}
 
-		const expectedWorkbookSha256 = await hashFileSha256(canonicalUri.fsPath);
+		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
+		await authorization?.assertUnchanged();
+		const expectedWorkbookSha256 = authorization?.workbookSha256 ?? await hashFileSha256(canonicalUri.fsPath);
 		const nativeOperations = operations.map(operation => {
 			switch (operation.kind) {
 				case 'createWorksheetTable':
@@ -775,10 +816,12 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			}
 		}) as NativeExcelEditOperation[];
 
+		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
 		const result = await applyNativeExcelEdits(
 			canonicalUri.fsPath,
 			nativeOperations,
-			expectedWorkbookSha256
+			expectedWorkbookSha256,
+			cancellationToken
 		);
 
 		const names = (kind: WorkbookObjectDesignToolInput['operations'][number]['kind']) =>
@@ -810,7 +853,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		sourceUri: vscode.Uri,
 		file: string,
 		source: string,
-		cancellationToken?: vscode.CancellationToken
+		cancellationToken?: vscode.CancellationToken,
+		authorization?: ToolMutationAuthorization
 	): Promise<VbaToolWriteResult> {
 		const componentExtension = path
 			.extname(file)
@@ -829,6 +873,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			);
 		}
 
+		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
+		await authorization?.assertUnchanged();
 		const sourcePath = sourceUri.fsPath;
 		await assertOoxmlPackageUnsignedForMutation(sourcePath);
 		const expectedTargetPath = path.join(
@@ -849,13 +895,16 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 				'-ComponentFileBase64',
 				Buffer.from(file, 'utf8').toString('base64'),
 				'-SourceBase64',
-				Buffer.from(source, 'utf8').toString('base64')
+				Buffer.from(source, 'utf8').toString('base64'),
+				'-ExpectedSourceSha256',
+				authorization?.workbookSha256 ?? await hashFileSha256(sourcePath)
 			],
 			path.dirname(sourcePath),
 			{
 				cancellationToken,
 				timeoutMs: VBA_BOOTSTRAP_TIMEOUT_MS,
-				cleanupOwnedExcel: true
+				cleanupOwnedExcel: true,
+				finishTransactionOnCancellation: true
 			}
 		);
 		if (result.code !== 0) {
@@ -917,23 +966,16 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			throw new Error('Le hash du classeur XLSM créé ne correspond pas au résultat.');
 		}
 
-		let contextResult: ExportContext | undefined;
+		let contextRefreshWarning: string | undefined;
 		try {
-			contextResult = await this.exportWorkbook(targetUri, {
-				open: false,
-				includeVba: true,
-				requestedByTool: true,
-				cancellationToken
+			const contextResult = await this.exportWorkbook(targetUri, {
+				open: false, includeVba: true, requestedByTool: true
 			});
-			if (!contextResult) {
-				throw new Error('Le nouveau projet VBA n’a pas pu être relu.');
-			}
+			if (!contextResult) throw new Error('Le nouveau projet VBA n’a pas pu être relu.');
 			await this.vbaWritebackService.prepare(contextResult);
-		} catch (error) {
-			this.outputChannel.appendLine(
-				`[vba bootstrap] Le fichier créé est conservé pour récupération : ${targetUri.fsPath}`
-			);
-			throw error;
+		} catch {
+			contextRefreshWarning = 'Le fichier XLSM est créé et vérifié. Rechargez le projet pour actualiser le contexte VBA.';
+			this.outputChannel.appendLine(`[vba bootstrap] ${contextRefreshWarning}`);
 		}
 
 		return {
@@ -942,7 +984,8 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			convertedToXlsm: true,
 			changed: true,
 			modifiedModules: parsed.modifiedModules as string[],
-			workbookSha256: parsed.workbookSha256
+			workbookSha256: parsed.workbookSha256,
+			contextRefreshWarning
 		};
 	}
 
@@ -1246,6 +1289,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 				activeTabGroup?: { activeTab?: { input?: unknown; isDirty?: boolean } };
 			};
 		};
+		let matchingTab: { isDirty?: boolean } | undefined;
 		for (const group of vscodeWindow.tabGroups?.all || []) {
 			for (const tab of group.tabs || []) {
 				const tabUri = getUriFromTabInput(tab.input);
@@ -1253,11 +1297,15 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 					tabUri?.scheme === 'file' &&
 					sameFile(tabUri.fsPath, uri.fsPath)
 				) {
-					return tab;
+					// A second, clean view must not hide unsaved target changes.
+					if (tab.isDirty) {
+						return tab;
+					}
+					matchingTab = tab;
 				}
 			}
 		}
-		return undefined;
+		return matchingTab;
 	}
 
 	private async ensureActiveWorkbookIsSaved(workbookUri: vscode.Uri): Promise<boolean> {
@@ -1266,17 +1314,30 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 			return true;
 		}
 
+		let savedTarget = false;
 		try {
-			await vscode.commands.executeCommand('workbench.action.files.save');
+			// The active editor may be an exported VBA source for another workbook.
+			// workspace.save is URI-bound (stable since VS Code 1.86); never use
+			// the targetless Save command or saveAll as a fallback here.
+			const savedUri = await vscode.workspace.save(workbookUri);
+			savedTarget = Boolean(
+				savedUri?.scheme === workbookUri.scheme &&
+				savedUri.authority === workbookUri.authority &&
+				sameFile(savedUri.fsPath, workbookUri.fsPath)
+			);
 		} catch (error) {
 			this.outputChannel.appendLine(
 				`[export] Échec de la sauvegarde préalable : ${String(error)}`
 			);
 		}
 
-		for (let attempt = 0; attempt < 20; attempt++) {
-			if (!this.findOpenTabForUri(workbookUri)?.isDirty) {
+		for (let attempt = 0; savedTarget && attempt < 20; attempt++) {
+			const savedTab = this.findOpenTabForUri(workbookUri);
+			if (savedTab?.isDirty === false) {
 				return true;
+			}
+			if (!savedTab) {
+				break;
 			}
 			await new Promise(resolve => setTimeout(resolve, 100));
 		}
@@ -1431,12 +1492,16 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 					),
 				options.timeoutMs
 			);
-			cancellationSubscription =
-				options.cancellationToken?.onCancellationRequested(() =>
-					abort(new vscode.CancellationError())
-				);
-			if (options.cancellationToken?.isCancellationRequested) {
-				abort(new vscode.CancellationError());
+			// Killing a committing transaction could hide a successful write or interrupt
+			// replacement/cleanup. Cancellation is honored up to spawn for mutations.
+			if (!options.finishTransactionOnCancellation) {
+				cancellationSubscription =
+					options.cancellationToken?.onCancellationRequested(() =>
+						abort(new vscode.CancellationError())
+					);
+				if (options.cancellationToken?.isCancellationRequested) {
+					abort(new vscode.CancellationError());
+				}
 			}
 		});
 	}

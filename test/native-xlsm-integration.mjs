@@ -50,5 +50,5 @@ runPowerShell('run-native-edit-tests.ps1', [
 ]);
 runPowerShell('run-vba-preservation-test.ps1', [
   '-WorkbookPath',
-  resolve(root, 'test', 'fixtures', 'DemoExcelUserForm.xlsm'),
+  resolve(process.env.EXCEL_VBA_SYNTHETIC_FIXTURE || resolve(root, 'test', 'fixtures', 'DemoExcelUserForm.xlsm')),
 ]);

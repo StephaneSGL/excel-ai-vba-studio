@@ -9,6 +9,9 @@ interface WebviewMessage {
     content?: unknown;
 }
 
+// These events originate in the extension host, never in a webview message.
+const HOST_LIFECYCLE_EVENTS = new Set(['fileChange', 'externalUpdate', 'dispose']);
+
 function isWebviewMessage(value: unknown): value is WebviewMessage {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
         return false;
@@ -77,7 +80,12 @@ export class Handler {
 
         // bind from webview
         panel.webview.onDidReceiveMessage((message: unknown) => {
-            if (!isWebviewMessage(message) || eventEmitter.listeners(message.type).length === 0) {
+            if (
+                handle.isEnd ||
+                !isWebviewMessage(message) ||
+                HOST_LIFECYCLE_EVENTS.has(message.type) ||
+                eventEmitter.listeners(message.type).length === 0
+            ) {
                 return;
             }
             eventEmitter.emit(message.type, message.content)

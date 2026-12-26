@@ -20,7 +20,7 @@ const findTagEnd = (xml: string, start: number): number => {
     return -1;
 };
 
-const scanMarkup = (xml: string, visitor: MarkupVisitor): boolean => {
+export const scanMarkup = (xml: string, visitor: MarkupVisitor): boolean => {
     let cursor = 0;
     while (cursor < xml.length) {
         const tagStart = xml.indexOf('<', cursor);

@@ -59,6 +59,7 @@ interface HelperResult {
 }
 
 export interface VbaWritebackResult {
+	contextRefreshWarning?: string;
 	changed: boolean;
 	modifiedModules: string[];
 	workbookSha256: string;
@@ -259,8 +260,11 @@ export class VbaWritebackService implements vscode.Disposable {
 	async applySource(
 		context: ExportContext,
 		file: string,
-		source: string
+		source: string,
+		expectedWorkbookSha256?: string,
+		cancellationToken?: vscode.CancellationToken
 	): Promise<VbaWritebackResult> {
+		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
 		if (this.disposed) {
 			throw new Error('Le service de réinjection VBA est arrêté.');
 		}
@@ -290,10 +294,15 @@ export class VbaWritebackService implements vscode.Disposable {
 			await this.prepare(context);
 		}
 
+		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
 		return await this.enqueue(key, async () => {
+			if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
 			const latestBaseline = this.baselines.get(key);
 			if (!latestBaseline) {
 				throw new Error('Le contexte VBA doit être rechargé.');
+			}
+			if (expectedWorkbookSha256 && latestBaseline.workbookSha256 !== expectedWorkbookSha256) {
+				throw new Error('Le contexte VBA ne correspond plus au classeur confirmé. Relancez la demande.');
 			}
 			const component = latestBaseline.components.get(
 				file.toLocaleLowerCase('en-US')
@@ -333,7 +342,7 @@ export class VbaWritebackService implements vscode.Disposable {
 							: {})
 					}
 				]
-			});
+			}, cancellationToken);
 			if (!result.ok) {
 				throw new Error(result.message || result.code || 'Réinjection VBA refusée.');
 			}
@@ -379,7 +388,8 @@ export class VbaWritebackService implements vscode.Disposable {
 
 	private async invokeHelper(
 		context: ExportContext,
-		request: Record<string, unknown>
+		request: Record<string, unknown>,
+		cancellationToken?: vscode.CancellationToken
 	): Promise<HelperResult> {
 		const executablePath = this.extensionContext.asAbsolutePath(
 			path.join('bin', 'win32-x64', 'excel-ai-vba-writeback.exe')
@@ -405,11 +415,14 @@ export class VbaWritebackService implements vscode.Disposable {
 				.slice(2)}.json`
 		);
 		await assertNoReparsePointChain(requestPath, requestDirectory);
+		if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
 		await fs.promises.writeFile(requestPath, requestText, {
 			encoding: 'utf8',
 			flag: 'wx'
 		});
 		try {
+			if (cancellationToken?.isCancellationRequested) throw new vscode.CancellationError();
+			// Native replacement is atomic; after dispatch return its real commit result.
 			return await new Promise<HelperResult>((resolve, reject) => {
 				const child = spawn(executablePath, [requestPath], {
 					cwd: path.dirname(context.workbookUri.fsPath),
