@@ -899,9 +899,6 @@ export function registerExcelAiVbaLanguageModelTool(
 			options: { input?: unknown },
 			cancellationToken?: vscode.CancellationToken
 		): Promise<unknown> {
-			if (cancellationToken?.isCancellationRequested) {
-				throw new vscode.CancellationError();
-			}
 			const input = parseWriteInput(options?.input);
 			const authorization = await writeConsent.authorize(input, { componentFile: input.componentFile, source: input.source }, cancellationToken);
 			const workbookUri = authorization.workbookUri;
@@ -912,9 +909,6 @@ export function registerExcelAiVbaLanguageModelTool(
 				cancellationToken,
 				authorization
 			);
-			if (cancellationToken?.isCancellationRequested) {
-				throw new vscode.CancellationError();
-			}
 			const Result = vscodeRuntime.LanguageModelToolResult;
 			const TextPart = vscodeRuntime.LanguageModelTextPart;
 			if (!Result || !TextPart) {
@@ -933,6 +927,7 @@ export function registerExcelAiVbaLanguageModelTool(
 						modifiedModules: writeResult.modifiedModules,
 						workbookSha256: writeResult.workbookSha256,
 						backupPath: writeResult.backupPath || null,
+						contextRefreshWarning: writeResult.contextRefreshWarning,
 						macrosExecuted: false,
 						accessVbomChanged: false
 					})
@@ -951,9 +946,6 @@ export function registerExcelAiVbaLanguageModelTool(
 			options: { input?: unknown },
 			cancellationToken?: vscode.CancellationToken
 		): Promise<unknown> {
-			if (cancellationToken?.isCancellationRequested) {
-				throw new vscode.CancellationError();
-			}
 			const input = parseDesignInput(options?.input);
 			const authorization = await designConsent.authorize(input, { operations: input.operations }, cancellationToken);
 			const workbookUri = authorization.workbookUri;
@@ -963,9 +955,6 @@ export function registerExcelAiVbaLanguageModelTool(
 				cancellationToken,
 				authorization
 			);
-			if (cancellationToken?.isCancellationRequested) {
-				throw new vscode.CancellationError();
-			}
 			const Result = vscodeRuntime.LanguageModelToolResult;
 			const TextPart = vscodeRuntime.LanguageModelTextPart;
 			if (!Result || !TextPart) {

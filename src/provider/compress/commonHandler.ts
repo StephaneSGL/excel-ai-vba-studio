@@ -22,7 +22,7 @@ import {
     type EmbeddedSpreadsheetReadOnlyReason,
 } from '@/provider/handlers/officeContent';
 import { createHash, randomUUID } from 'crypto';
-import { basename, extname, join, parse } from 'path';
+import { basename, extname } from 'path';
 import * as vscode from 'vscode';
 import { Uri, workspace } from 'vscode';
 
@@ -32,18 +32,26 @@ const MACRO_WRITE_BLOCKED_MESSAGE =
     'Protection VBA : les anciens classeurs .xls restent en lecture seule dans l’éditeur intégré afin de préserver leurs macros et données héritées. Ouvrez le fichier dans Microsoft Excel pour le modifier.';
 const NATIVE_BINARY_WRITE_BLOCKED_MESSAGE =
     'La sauvegarde XLSM complète est bloquée pour préserver le projet VBA. Utilisez la sauvegarde native ciblée de l’extension.';
-const SAVE_FORMATS: Record<string, { label: string; exts: string[] }> = {
-    xlsx: { label: 'Excel Workbook', exts: ['xlsx'] },
-    xlsm: { label: 'Excel Macro-Enabled Workbook', exts: ['xlsm'] },
-    xls: { label: 'Excel 97-2003 Workbook', exts: ['xls'] },
-    ods: { label: 'OpenDocument Spreadsheet', exts: ['ods'] },
-    csv: { label: 'CSV (Comma delimited)', exts: ['csv'] },
-    tsv: { label: 'TSV (Tab delimited)', exts: ['tsv'] },
-};
+const SAVE_FORMATS = new Set(['xlsx', 'xlsm', 'xls', 'ods', 'csv', 'tsv']);
+
+interface SaveRequest {
+    requestId: string;
+    loadVersion: number;
+    sourceSha256: string | undefined;
+    destination?: Uri;
+    promise: Promise<void>;
+    resolve: () => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+    cancellation: vscode.CancellationTokenSource;
+    cancellationSubscription?: vscode.Disposable;
+    completion?: Promise<void>;
+    finish?: () => void;
+}
 
 export interface OfficeEditorSession {
-    save(): Promise<void>;
-    saveAs(destination: Uri): Promise<void>;
+    save(cancellation?: vscode.CancellationToken): Promise<void>;
+    saveAs(destination: Uri, cancellation?: vscode.CancellationToken): Promise<void>;
     revert(): Promise<void>;
     backup(): Promise<OfficeEditorBackup>;
 }
@@ -147,23 +155,11 @@ export function handleCommonEvent(
     let restoredSourceSha256 = lifecycle?.restoredSourceSha256;
     let hasUnsavedChanges = restoredSheets !== undefined;
     let externalChangePrompt: Promise<void> | undefined;
-    let pendingSave:
-        | {
-              promise: Promise<void>;
-              resolve: () => void;
-              reject: (error: Error) => void;
-              timer: ReturnType<typeof setTimeout>;
-          }
-        | undefined;
-    let pendingSaveAs:
-        | {
-              destination: Uri;
-              promise: Promise<void>;
-              resolve: () => void;
-              reject: (error: Error) => void;
-              timer: ReturnType<typeof setTimeout>;
-          }
-        | undefined;
+    let disposed = false;
+    let loadVersion = 0;
+    let pendingSave: SaveRequest | undefined;
+    let pendingSaveAs: SaveRequest | undefined;
+    let activeSave: SaveRequest | undefined;
     let pendingBackup:
         | {
               requestId: string;
@@ -223,7 +219,11 @@ export function handleCommonEvent(
             if (!force && shouldSkipFileChange(uri)) {
                 return;
             }
+            if (disposed) return;
+            failPendingSave(new Error('Save cancelled because the spreadsheet is reloading.'));
+            loadVersion += 1;
             await refreshReadOnlyState();
+            if (disposed) return;
             if (isVirtualUri(uri)) {
                 nativeLoadGeneration = undefined;
                 loadedSourceSha256 = await emitVirtualOfficeOpen(handler, uri, {
@@ -249,92 +249,120 @@ export function handleCommonEvent(
         return queuedSend;
     };
 
-    const failPendingSave = (error: Error): void => {
+    const isPendingSave = (request: SaveRequest): boolean =>
+        !disposed && (pendingSave === request || pendingSaveAs === request);
+
+    const failPendingSave = (error: Error, only?: SaveRequest): void => {
         for (const request of [pendingSave, pendingSaveAs]) {
-            if (request) {
+            if (request && (!only || request === only)) {
                 clearTimeout(request.timer);
+                request.cancellation.cancel();
+                if (activeSave !== request) {
+                    request.cancellationSubscription?.dispose();
+                    request.cancellation.dispose();
+                }
                 request.reject(error);
+                if (pendingSave === request) pendingSave = undefined;
+                if (pendingSaveAs === request) pendingSaveAs = undefined;
             }
         }
-        pendingSave = undefined;
-        pendingSaveAs = undefined;
     };
 
-    const completeSave = (): void => {
-        const requests = [pendingSave, pendingSaveAs];
-        pendingSave = undefined;
-        pendingSaveAs = undefined;
+    const assertCurrentSave = (request: SaveRequest): void => {
+        if (!isPendingSave(request) || request.cancellation.token.isCancellationRequested
+            || request.loadVersion !== loadVersion) {
+            throw new Error('Spreadsheet save was cancelled or its loaded version changed.');
+        }
+    };
+
+    const takeSaveRequest = (payload: unknown, saveAs = false): SaveRequest | undefined => {
+        const request = saveAs ? pendingSaveAs : pendingSave;
+        if (!request || disposed || activeSave || !payload || typeof payload !== 'object'
+            || (payload as { requestId?: unknown }).requestId !== request.requestId) return undefined;
+        // This deadline covers the renderer response. Once a write starts, its
+        // own transaction must finish (or fail) before reporting its outcome.
+        clearTimeout(request.timer);
+        activeSave = request;
+        request.completion = new Promise(resolve => { request.finish = resolve; });
+        return request;
+    };
+
+    const finishSave = (request: SaveRequest): void => {
+        if (activeSave === request) activeSave = undefined;
+        request.cancellationSubscription?.dispose();
+        request.cancellation.dispose();
+        request.finish?.();
+    };
+
+    const completeSave = (request: SaveRequest): boolean => {
+        if (!isPendingSave(request) || request.loadVersion !== loadVersion) return false;
+        if (pendingSave === request) pendingSave = undefined;
+        if (pendingSaveAs === request) pendingSaveAs = undefined;
+        clearTimeout(request.timer);
         updateDirty(false);
-        for (const request of requests) {
-            if (request) {
-                clearTimeout(request.timer);
-                request.resolve();
+        request.resolve();
+        return true;
+    };
+
+    const createSaveRequest = (destination?: Uri, cancellation?: vscode.CancellationToken): SaveRequest => {
+        let resolveRequest!: () => void;
+        let rejectRequest!: (error: Error) => void;
+        const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+            resolveRequest = resolvePromise;
+            rejectRequest = rejectPromise;
+        });
+        const request: SaveRequest = {
+            requestId: randomUUID(), loadVersion, sourceSha256: loadedSourceSha256,
+            destination, promise, resolve: resolveRequest, reject: rejectRequest,
+            cancellation: new vscode.CancellationTokenSource(),
+            timer: setTimeout(() => {
+                failPendingSave(new Error('Timed out while waiting for the spreadsheet save.'), request);
+                handler.emit('writeBlocked', { requestId: request.requestId, message: 'Spreadsheet save timed out.' });
+            }, 120_000),
+        };
+        request.cancellationSubscription = cancellation?.onCancellationRequested(() => {
+            request.cancellation.cancel();
+            // A transaction already dispatched to Excel reports its actual result.
+            // Before dispatch, native and portable writers check this token again.
+            if (isPendingSave(request) && activeSave !== request) {
+                failPendingSave(new vscode.CancellationError(), request);
+                handler.emit('writeBlocked', { requestId: request.requestId, message: 'Spreadsheet save was cancelled.' });
             }
-        }
+        });
+        return request;
     };
 
-    const requestSave = (): Promise<void> => {
-        if (pendingSave) {
-            return pendingSave.promise;
-        }
-        if (pendingSaveAs) {
-            return Promise.reject(new Error('A Save As operation is already running.'));
-        }
-        let resolveRequest!: () => void;
-        let rejectRequest!: (error: Error) => void;
-        const promise = new Promise<void>((resolvePromise, rejectPromise) => {
-            resolveRequest = resolvePromise;
-            rejectRequest = rejectPromise;
-        });
-        const request = {
-            promise,
-            resolve: resolveRequest,
-            reject: rejectRequest,
-            timer: setTimeout(() => {
-                if (pendingSave === request) {
-                    pendingSave = undefined;
-                    rejectRequest(new Error('Timed out while waiting for the spreadsheet save.'));
-                }
-            }, 120_000),
-        };
+    const requestSave = (cancellation?: vscode.CancellationToken): Promise<void> => {
+        if (cancellation?.isCancellationRequested) return Promise.reject(new vscode.CancellationError());
+        if (pendingSave) return pendingSave.promise;
+        if (disposed || activeSave) return Promise.reject(new Error('The spreadsheet editor is closed or a previous save is finishing.'));
+        if (pendingSaveAs) return Promise.reject(new Error('A Save As operation is already running.'));
+        const request = createSaveRequest(undefined, cancellation);
         pendingSave = request;
-        handler.emit('requestSave');
-        return promise;
+        handler.emit('requestSave', { requestId: request.requestId });
+        return request.promise;
     };
 
-    const requestSaveAs = (destination: Uri): Promise<void> => {
+    const requestSaveAs = (destination: Uri, cancellation?: vscode.CancellationToken): Promise<void> => {
+        if (cancellation?.isCancellationRequested) return Promise.reject(new vscode.CancellationError());
         if (pendingSaveAs) {
-            return pendingSaveAs.promise;
+            return pendingSaveAs.destination?.toString() === destination.toString()
+                ? pendingSaveAs.promise
+                : Promise.reject(new Error('A Save As operation to a different destination is already running.'));
         }
-        if (pendingSave) {
-            return Promise.reject(new Error('A save operation is already running.'));
-        }
-        let resolveRequest!: () => void;
-        let rejectRequest!: (error: Error) => void;
-        const promise = new Promise<void>((resolvePromise, rejectPromise) => {
-            resolveRequest = resolvePromise;
-            rejectRequest = rejectPromise;
-        });
-        const request = {
-            destination,
-            promise,
-            resolve: resolveRequest,
-            reject: rejectRequest,
-            timer: setTimeout(() => {
-                if (pendingSaveAs === request) {
-                    pendingSaveAs = undefined;
-                    rejectRequest(new Error('Timed out while waiting for Save As.'));
-                }
-            }, 120_000),
-        };
+        if (disposed || activeSave) return Promise.reject(new Error('The spreadsheet editor is closed or a previous save is finishing.'));
+        if (pendingSave) return Promise.reject(new Error('A save operation is already running.'));
+        const request = createSaveRequest(destination, cancellation);
         pendingSaveAs = request;
         handler.emit('requestSaveAs', {
+            requestId: request.requestId,
             ext: extname(destination.fsPath).replace(/^\./, '').toLowerCase(),
         });
-        return promise;
+        return request.promise;
     };
 
     const requestBackup = (): Promise<OfficeEditorBackup> => {
+        if (disposed) return Promise.reject(new Error('Spreadsheet editor was closed.'));
         if (pendingBackup) {
             return pendingBackup.promise;
         }
@@ -383,6 +411,8 @@ export function handleCommonEvent(
         saveAs: requestSaveAs,
         revert: async () => {
             failPendingSave(new Error('Save cancelled by revert.'));
+            activeSave?.cancellation.cancel();
+            await activeSave?.completion;
             restoredSheets = undefined;
             restoredSourceSha256 = undefined;
             updateDirty(false);
@@ -458,9 +488,13 @@ export function handleCommonEvent(
             }
             updateDirty(true);
         })
-        .on('save', async (content: unknown) => {
+        .on('save', async (payload: { requestId?: string; content?: unknown }) => {
+            const request = takeSaveRequest(payload);
+            if (!request) return;
             try {
+                assertCurrentSave(request);
                 const state = await refreshReadOnlyState();
+                assertCurrentSave(request);
                 if (state.readOnlyReason === 'portable-preservation') throw new Error(PORTABLE_PRESERVATION_MESSAGE);
                 if (state.readOnlyReason === 'macro-preservation') {
                     notifyMacroWriteBlocked(handler);
@@ -482,23 +516,24 @@ export function handleCommonEvent(
                         packageSignatureBlockedMessage(state.readOnlyReason)
                     );
                 }
-                const bytes = toBytes(content);
+                const bytes = toBytes(payload.content);
                 if (state.readOnly) {
                     throw new Error('Read-only spreadsheets must be saved to a new file.');
                 }
                 await assertUriOoxmlPackageUnsignedForMutation(uri);
                 await assertPortableSourceUnchanged();
                 await assertPortableOutput(bytes, extname(uri.fsPath).toLowerCase());
+                assertCurrentSave(request);
                 fileSaveTimes[uri.toString()] = Date.now();
                 if (uri.scheme === 'file' && process.platform !== 'win32') {
-                    loadedSourceSha256 = await savePortableFile(uri.fsPath, bytes, loadedSourceSha256!);
+                    loadedSourceSha256 = await savePortableFile(uri.fsPath, bytes, request.sourceSha256!, () => assertCurrentSave(request));
                 } else {
                     await workspace.fs.writeFile(uri, bytes);
                     loadedSourceSha256 = createHash('sha256').update(bytes).digest('hex');
                 }
                 fileSaveTimes[uri.toString()] = Date.now();
-                completeSave();
-                handler.emit('saveDone', {
+                if (completeSave(request)) handler.emit('saveDone', {
+                    requestId: request.requestId,
                     sourceSha256: createHash('sha256')
                         .update(bytes)
                         .digest('hex'),
@@ -506,16 +541,24 @@ export function handleCommonEvent(
             } catch (error) {
                 const saveError =
                     error instanceof Error ? error : new Error(String(error));
-                failPendingSave(saveError);
-                handler.emit('writeBlocked', {
+                const current = isPendingSave(request);
+                failPendingSave(saveError, request);
+                if (current) handler.emit('writeBlocked', {
+                    requestId: request.requestId,
                     message: saveError.message,
                 });
                 throw saveError;
+            } finally {
+                finishSave(request);
             }
         })
-        .on('saveAs', async (payload: { content: number[]; ext?: string }) => {
+        .on('saveAs', async (payload: { requestId?: string; content: number[]; ext?: string }) => {
+            const request = takeSaveRequest(payload, true);
+            if (!request) return;
             try {
+                assertCurrentSave(request);
                 const state = await refreshReadOnlyState();
+                assertCurrentSave(request);
                 if (state.readOnlyReason === 'portable-preservation') throw new Error(PORTABLE_PRESERVATION_MESSAGE);
                 if (state.readOnlyReason === 'macro-preservation') {
                     notifyMacroWriteBlocked(handler);
@@ -538,33 +581,13 @@ export function handleCommonEvent(
                     );
                 }
                 const ext = (payload?.ext ?? 'xlsx').toLowerCase();
-                const format = SAVE_FORMATS[ext];
-                if (!format || !Array.isArray(payload?.content)) {
+                if (!SAVE_FORMATS.has(ext) || !Array.isArray(payload?.content)) {
                     throw new Error(`Unsupported spreadsheet save format: ${ext}`);
                 }
 
                 const bytes = toBytes(payload.content);
-                const providerSaveAs = Boolean(pendingSaveAs);
-                let target = pendingSaveAs?.destination;
-                if (!target) {
-                    const { dir, name } = parse(uri.fsPath);
-                    const defaultFileName = `${name}.${ext}`;
-                    const defaultUri = uri.scheme === 'file'
-                        ? Uri.file(join(dir, defaultFileName))
-                        : Uri.joinPath(uri, '..', defaultFileName);
-                    target = await vscode.window.showSaveDialog({
-                        defaultUri,
-                        filters: { [format.label]: format.exts },
-                    });
-                }
-                if (!target) {
-                    const cancelled = new Error('Save As was cancelled.');
-                    failPendingSave(cancelled);
-                    handler.emit('writeBlocked', {
-                        message: cancelled.message,
-                    });
-                    return;
-                }
+                const target = request.destination;
+                if (!target) throw new Error('Save As is missing its selected destination.');
 
                 await assertUriOoxmlPackageUnsignedForMutation(uri);
                 await assertPortableSourceUnchanged();
@@ -578,47 +601,50 @@ export function handleCommonEvent(
                     await assertExistingUriOoxmlPackageUnsignedForMutation(target);
                 }
 
+                assertCurrentSave(request);
                 fileSaveTimes[target.toString()] = Date.now();
                 if (target.scheme === 'file' && target.toString() !== uri.toString()) {
-                    await createPortableFile(target.fsPath, bytes);
+                    await createPortableFile(target.fsPath, bytes, () => assertCurrentSave(request));
                 } else if (target.scheme === 'file' && process.platform !== 'win32') {
-                    loadedSourceSha256 = await savePortableFile(target.fsPath, bytes, loadedSourceSha256!);
+                    loadedSourceSha256 = await savePortableFile(target.fsPath, bytes, request.sourceSha256!, () => assertCurrentSave(request));
                 } else {
                     await workspace.fs.writeFile(target, bytes);
                     if (target.toString() === uri.toString()) loadedSourceSha256 = createHash('sha256').update(bytes).digest('hex');
                 }
                 fileSaveTimes[target.toString()] = Date.now();
-                completeSave();
-                handler.emit('saveDone', {
+                if (completeSave(request)) handler.emit('saveDone', {
+                    requestId: request.requestId,
                     sourceSha256: createHash('sha256')
                         .update(bytes)
                         .digest('hex'),
                 });
-                if (!providerSaveAs) {
-                    await vscode.commands.executeCommand(
-                        'vscode.openWith',
-                        target,
-                        'excelAiVbaStudio.officeViewer'
-                    );
-                }
             } catch (error) {
                 const saveError =
                     error instanceof Error ? error : new Error(String(error));
-                failPendingSave(saveError);
-                handler.emit('writeBlocked', {
+                const current = isPendingSave(request);
+                failPendingSave(saveError, request);
+                if (current) handler.emit('writeBlocked', {
+                    requestId: request.requestId,
                     message: saveError.message,
                 });
                 throw saveError;
+            } finally {
+                finishSave(request);
             }
         })
         .on('saveNative', async (payload: {
+            requestId?: string;
             operations: NativeExcelEditOperation[];
             expectedWorkbookSha256: string;
             nativeLoadGeneration: string;
         }) => {
+            const request = takeSaveRequest(payload);
+            if (!request) return;
             try {
+                assertCurrentSave(request);
                 if (!nativeExcel) throw new Error(NATIVE_EXCEL_UNAVAILABLE_MESSAGE);
                 const state = await refreshReadOnlyState();
+                assertCurrentSave(request);
                 if (
                     state.readOnlyReason === 'package-signature' ||
                     state.readOnlyReason === 'package-signature-verification'
@@ -646,7 +672,10 @@ export function handleCommonEvent(
 
                 if (
                     !nativeLoadGeneration ||
-                    payload?.nativeLoadGeneration !== nativeLoadGeneration
+                    payload?.nativeLoadGeneration !== nativeLoadGeneration ||
+                    !request.sourceSha256 ||
+                    payload.expectedWorkbookSha256 !== request.sourceSha256 ||
+                    request.sourceSha256 !== loadedSourceSha256
                 ) {
                     throw new Error(
                         'La sauvegarde native est refusée : une version plus récente est en cours de chargement.'
@@ -655,40 +684,54 @@ export function handleCommonEvent(
 
                 await assertUriOoxmlPackageUnsignedForMutation(uri);
 
+                assertCurrentSave(request);
                 fileSaveTimes[uri.toString()] = Date.now();
                 await applyNativeExcelEdits(
                     uri.fsPath,
                     payload.operations,
-                    payload.expectedWorkbookSha256
+                    request.sourceSha256,
+                    request.cancellation.token
                 );
                 nativeLoadGeneration = undefined;
                 fileSaveTimes[uri.toString()] = Date.now();
-                completeSave();
-                handler.emit('saveDone');
-                await send(true);
+                if (completeSave(request)) {
+                    handler.emit('saveDone', { requestId: request.requestId });
+                    await send(true);
+                }
             } catch (error) {
                 const message =
                     error instanceof Error
                         ? error.message
                         : 'La sauvegarde native Excel a échoué.';
-                handler.emit('writeBlocked', {
-                    reason: 'native-excel-editing',
-                    message,
-                });
-                failPendingSave(
-                    error instanceof Error ? error : new Error(message)
-                );
-                void vscode.window.showErrorMessage(message);
+                const current = isPendingSave(request);
+                failPendingSave(error instanceof Error ? error : new Error(message), request);
+                if (current) {
+                    handler.emit('writeBlocked', {
+                        requestId: request.requestId,
+                        reason: 'native-excel-editing', message,
+                    });
+                    void vscode.window.showErrorMessage(message);
+                }
+            } finally {
+                finishSave(request);
             }
         })
-        .on('clean', () => {
-            completeSave();
-            handler.emit('saveDone');
+        .on('clean', (payload?: { requestId?: string }) => {
+            const request = takeSaveRequest(payload);
+            if (!request) return;
+            try {
+                assertCurrentSave(request);
+                if (completeSave(request)) handler.emit('saveDone', { requestId: request.requestId });
+            } catch (error) {
+                failPendingSave(error instanceof Error ? error : new Error(String(error)), request);
+            } finally {
+                finishSave(request);
+            }
         })
-        .on('saveRejected', (payload?: { message?: string }) => {
-            failPendingSave(
-                new Error(payload?.message || 'Spreadsheet save was refused.')
-            );
+        .on('saveRejected', (payload?: { requestId?: string; message?: string }) => {
+            const request = [pendingSave, pendingSaveAs].find(candidate => candidate?.requestId === payload?.requestId);
+            if (!request || activeSave === request) return;
+            failPendingSave(new Error(typeof payload?.message === 'string' ? payload.message : 'Spreadsheet save was refused.'), request);
         })
         .on('requestHostSave', async () => {
             try {
@@ -732,10 +775,11 @@ export function handleCommonEvent(
             if (payload?.error) {
                 request.reject(new Error(payload.error));
             } else if (
-                !/^[0-9a-f]{64}$/.test(payload?.sourceSha256 ?? '')
+                !/^[0-9a-f]{64}$/.test(payload?.sourceSha256 ?? '') ||
+                payload?.sourceSha256 !== loadedSourceSha256
             ) {
                 request.reject(
-                    new Error('Spreadsheet backup is missing its source hash.')
+                    new Error('Spreadsheet backup source does not match the loaded workbook.')
                 );
             } else {
                 request.resolve({
@@ -785,6 +829,8 @@ export function handleCommonEvent(
             }
         })
         .on('dispose', () => {
+            disposed = true;
+            activeSave?.cancellation.cancel();
             sessionRegistration?.dispose();
             failPendingSave(new Error('Spreadsheet editor was closed.'));
             if (pendingBackup) {

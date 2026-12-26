@@ -28,6 +28,9 @@ try {
       contents: [
         "export { default as Editor } from './src/react/view/excel/x-spreadsheet/component/editor.js';",
         "export * from './src/react/view/excel/x-spreadsheet/core/clipboard_html.js';",
+        "export { default as Font } from './src/react/view/excel/x-spreadsheet/component/toolbar/font.js';",
+        "export { default as FontSize } from './src/react/view/excel/x-spreadsheet/component/toolbar/font_size.js';",
+        "export { excelJsCellToStyle } from './src/react/view/excel/excel_styles.ts';",
       ].join('\n'),
       resolveDir: root, loader: 'js',
     },
@@ -77,6 +80,25 @@ try {
     }
     editor.cancel();
     document.body.replaceChildren();
+    const fontItem = new UiSecurity.Font();
+    const fontSizeItem = new UiSecurity.FontSize();
+    document.body.append(fontItem.el.el, fontSizeItem.el.el);
+    for (const font of ['Times New Roman', 'A & <B> "quoted"', '<style>body{--toolbar-security-probe:injected}</style>Arial', '<b data-security-probe>Arial</b>']) {
+      // Use the same imported style and toolbar state path as workbook selection.
+      const style = UiSecurity.excelJsCellToStyle({ font: { name: font, size: 12 } });
+      fontItem.setState(style.font.name);
+      fontSizeItem.setState(style.font.size);
+      checks.push(fontItem.dd.title.el.textContent === font,
+        fontItem.dd.title.el.children.length === 0,
+        fontSizeItem.dd.title.el.textContent === '12',
+        getComputedStyle(document.body).getPropertyValue('--toolbar-security-probe') === '');
+    }
+    let selectedFont;
+    fontItem.change = (tag, value) => { selectedFont = { tag, value }; };
+    fontItem.dd.contentEl.el.querySelector('.x-spreadsheet-item:not(.divider)').click();
+    checks.push(selectedFont?.tag === 'font-name', typeof selectedFont?.value === 'string',
+      fontItem.dd.title.el.children.length === 0, fontItem.dd.title.el.textContent.length > 0);
+    document.body.replaceChildren();
     for (const font of ['Times New Roman', 'A"B', 'A\\B', 'Family, Name', 'Arial"></td><td>INJECTED', 'A;position:fixed', 'A\nB']) {
       const html = UiSecurity.formatHtmlClipboard({
         defaultStyle: () => ({ font: { name: 'Arial' } }),
@@ -114,7 +136,7 @@ try {
     return checks;
   });
   assert.ok(checks.every(Boolean), `Real DOM security regression failed: ${JSON.stringify(checks)}`);
-  console.log(`Browser UI security passed (${checks.length} checks): literal cell editing, encoded clipboard fonts, safe rich paste and preserved formatting/merges.`);
+  console.log(`Browser UI security passed (${checks.length} checks): literal cell editing and toolbar fonts, encoded clipboard fonts, safe rich paste and preserved formatting/merges.`);
 } finally {
   await browser?.close();
   child?.kill('SIGTERM');

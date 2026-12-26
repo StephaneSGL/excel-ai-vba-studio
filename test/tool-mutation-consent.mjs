@@ -13,8 +13,11 @@ const calls = [];
 let active = uri(join(temporary, 'book.xlsm'));
 let decision = 'Appliquer cette modification';
 let duringConfirmation;
+let duringMutation;
+let modalCalls = 0;
 const workspace = { isTrusted: true, textDocuments: [], workspaceFolders: [{ uri: uri(temporary) }] };
 const window = { tabGroups: { all: [] }, async showWarningMessage(_message, options) {
+  modalCalls++;
   assert.equal(options.modal, true);
   assert.ok(options.detail.includes(active.fsPath));
   if (duringConfirmation) await duringConfirmation();
@@ -23,9 +26,9 @@ const window = { tabGroups: { all: [] }, async showWarningMessage(_message, opti
 const service = {
   getOutputChannel: () => ({ appendLine() {} }),
   resolveToolWorkbookUri: async input => input.workbookPath ? uri(input.workbookPath) : active,
-  async writeVbaFromTool(...args) { calls.push(['module', ...args]); return { targetWorkbookPath: args[0].fsPath, changed: true }; },
-  async designVbaFromTool(...args) { calls.push(['vbaDesign', ...args]); return { changed: true }; },
-  async designWorkbookObjectsFromTool(...args) { calls.push(['workbookDesign', ...args]); return { changed: true }; },
+  async writeVbaFromTool(...args) { calls.push(['module', ...args]); duringMutation?.(); return { targetWorkbookPath: args[0].fsPath, changed: true }; },
+  async designVbaFromTool(...args) { calls.push(['vbaDesign', ...args]); duringMutation?.(); return { changed: true }; },
+  async designWorkbookObjectsFromTool(...args) { calls.push(['workbookDesign', ...args]); duringMutation?.(); return { changed: true }; },
 };
 globalThis.__mutationTest = { workspace, window, uri, tools,
   canonicalize: async value => uri(await realpath(value.fsPath)),
@@ -136,6 +139,37 @@ try {
     assert.equal(calls.at(-1)[0], 'workbookDesign');
     await write.prepareInvocation({ input });
     await assert.rejects(write.invoke({ input }, { isCancellationRequested: true }));
+    await assert.rejects(write.invoke({ input }), /Préparez/);
+    // Concurrent attempts cannot share one prepared consent.
+    await write.prepareInvocation({ input });
+    const attempts = await Promise.allSettled([write.invoke({ input }), write.invoke({ input })]);
+    assert.equal(attempts.filter(item => item.status === 'fulfilled').length, 1);
+    // Cancellation while checking the snapshot must not open a modal.
+    await write.prepareInvocation({ input });
+    const beforeModal = modalCalls;
+    const beforeCalls = calls.length;
+    // A token getter deterministically cancels at the second guard (after snapshot).
+    let cancellationReads = 0;
+    await assert.rejects(write.invoke({ input }, { get isCancellationRequested() { return ++cancellationReads > 1; } }));
+    assert.equal(modalCalls, beforeModal);
+    assert.equal(calls.length, beforeCalls);
+    // The authorization retains the token after the dialog.
+    const authorizedToken = { isCancellationRequested: false };
+    await write.prepareInvocation({ input });
+    await write.invoke({ input }, authorizedToken);
+    const authorization = calls.at(-1)[5];
+    authorizedToken.isCancellationRequested = true;
+    await assert.rejects(authorization.assertUnchanged());
+    // Once the service reports a committed transaction, cancellation cannot turn
+    // that success into a fictitious rollback for any of the three mutation tools.
+    for (const [tool, toolInput] of [[write, input], [design, operations], [objects, objectInput]]) {
+      const token = { isCancellationRequested: false };
+      await tool.prepareInvocation({ input: toolInput });
+      duringMutation = () => { token.isCancellationRequested = true; };
+      assert.ok(await tool.invoke({ input: toolInput }, token));
+      duringMutation = undefined;
+    }
+
     console.log('Tool mutation consent passed: all three tools, exact payload/target/state, cancellation, replay, dirty/untrusted guards and XLSX-to-XLSM control.');
   }
 } finally {

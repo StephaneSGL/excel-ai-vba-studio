@@ -417,16 +417,17 @@ export function applySpreadsheetStyle(cell: ExcelJS.Cell, style: CellStyle) {
 
 export class StyleRegistry {
     private styles: CellStyle[] = [];
+    private indexes = new Map<string, number>();
 
     add(style: CellStyle | null): number | undefined {
         if (!style) return undefined;
-        for (let i = 0; i < this.styles.length; i += 1) {
-            if (JSON.stringify(this.styles[i]) === JSON.stringify(style)) {
-                return i;
-            }
-        }
+        const key = JSON.stringify(style);
+        const existing = this.indexes.get(key);
+        if (existing !== undefined) return existing;
+        const index = this.styles.length;
+        this.indexes.set(key, index);
         this.styles.push(style);
-        return this.styles.length - 1;
+        return index;
     }
 
     getStyles(): CellStyle[] {

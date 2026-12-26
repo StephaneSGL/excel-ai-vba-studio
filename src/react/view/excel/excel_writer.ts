@@ -22,6 +22,7 @@ import { hyperlinkKey, writeCellHyperlink, type SpreadsheetHyperlink } from './e
 import { writeWorksheetValidations } from './excel_validation';
 import { writeWorksheetProtection } from './excel_protection';
 import { writeWorksheetImages } from './excel_images';
+import { assertSpreadsheetState, SpreadsheetBudget, SPREADSHEET_LIMITS, spreadsheetLimit, spreadsheetRange } from './spreadsheet_limits';
 
 const DEFAULT_COL_WIDTH = 100;
 const EXCEL_TABLE_STYLES = new Set(buildExcelTableStyleCatalog());
@@ -37,6 +38,8 @@ interface ParsedTableRange {
 export { buildFormattingSnapshot, hasFormattingChanged } from './excel_meta';
 
 export interface ExportOptions {
+    /** Host-issued save operation, echoed without changing its destination. */
+    requestId?: string;
     /** 通过另存为对话框保存，而非覆盖当前文件 */
     saveAs?: boolean;
     /** saveAs 时指定目标格式 */
@@ -100,10 +103,12 @@ function assertTableName(value: string, label: string): string {
 
 function validateWorkbookTables(sheets: SheetData[]): void {
     const workbookNames = new Set<string>();
+    const budget = new SpreadsheetBudget();
     sheets.forEach((sheet, sheetIndex) => {
         const parsedTables: Array<{ table: SheetTableData; range: ParsedTableRange }> = [];
         (sheet.tables ?? []).forEach(table => {
             const range = parseTableRange(table.rangeRef);
+            budget.expand(spreadsheetRange(range.ref).area, 'table cells');
             const rowCount = range.endRow - range.startRow + 1;
             const minimumRows = minimumExcelTableRangeRows(table.totalsRow);
             if (rowCount < minimumRows) {
@@ -379,10 +384,10 @@ async function writeSheetToExcelJs(worksheet: ExcelJS.Worksheet, workbook: Excel
 async function emitSave(buffer: Uint8Array, options?: ExportOptions) {
     const content = [...buffer];
     if (options?.saveAs) {
-        handler.emit('saveAs', { content, ext: options.saveAsExt ?? 'xlsx' });
+        handler.emit('saveAs', { content, ext: options.saveAsExt ?? 'xlsx', requestId: options.requestId });
         return;
     }
-    handler.emit('save', content);
+    handler.emit('save', { content, requestId: options?.requestId });
 }
 
 async function patchWorkbookSortStates(buffer: Uint8Array, sheets: SheetData[]) {
@@ -397,6 +402,7 @@ async function patchWorkbookSortStates(buffer: Uint8Array, sheets: SheetData[]) 
 }
 
 export async function buildExcelWorkbookBuffer(sheets: SheetData[]): Promise<Uint8Array> {
+    assertSpreadsheetState(sheets);
     validateWorkbookTables(sheets);
     const workbook = new ExcelJS.Workbook();
     for (let i = 0; i < sheets.length; i += 1) {
@@ -446,14 +452,54 @@ function dataToSheetJs(xws: SheetData) {
     return ws;
 }
 
-function exportWithSheetJs(sheets: SheetData[], bookType: XLSX.BookType) {
+function assertSheetJsExportBudget(sheets: SheetData[], format: string): void {
+    let rectangles = 0;
+    let arraySlots = 0;
+    for (const sheet of sheets) {
+        let firstRow = Infinity;
+        let firstColumn = Infinity;
+        let lastRow = -1;
+        let lastColumn = -1;
+        const rows = sheet.rows;
+        for (const key in rows ?? {}) {
+            if (key === 'len' || !Object.prototype.hasOwnProperty.call(rows, key)) continue;
+            const ri = Number(key);
+            if (ri >= (rows?.len ?? 0)) continue;
+            const row = rows?.[ri];
+            if (!isRowData(row)) continue;
+            let rowWidth = 0;
+            for (const ciKey of Object.keys(row.cells ?? {})) {
+                const ci = Number(ciKey);
+                firstRow = Math.min(firstRow, ri);
+                firstColumn = Math.min(firstColumn, ci);
+                lastRow = Math.max(lastRow, ri);
+                lastColumn = Math.max(lastColumn, ci);
+                rowWidth = Math.max(rowWidth, ci + 1);
+            }
+            arraySlots += rowWidth;
+        }
+        if (lastRow < 0) continue;
+        if (format === 'xls' && (lastRow >= 65_536 || lastColumn >= 256)) {
+            throw new Error('The XLS format cannot preserve cells beyond row 65536 or column IV. Save as XLSX instead.');
+        }
+        // These serializers scan a rectangle even when only two cells exist.
+        // AOA conversion also visits holes in every sparse per-row array.
+        rectangles += (lastRow - firstRow + 1) * (lastColumn - firstColumn + 1);
+        if (rectangles > SPREADSHEET_LIMITS.rangeArea || arraySlots > SPREADSHEET_LIMITS.rangeArea) {
+            spreadsheetLimit('dense export area');
+        }
+    }
+}
+
+function exportWithSheetJs(sheets: SheetData[], bookType: XLSX.BookType, requestId?: string) {
+    assertSheetJsExportBudget(sheets, bookType);
     const workbook = XLSX.utils.book_new();
     for (let i = 0; i < sheets.length; i += 1) {
         const sheetData = sheets[i];
         XLSX.utils.book_append_sheet(workbook, dataToSheetJs(sheetData), sheetData.name || `Sheet${i + 1}`);
     }
     const buffer = XLSX.write(workbook, { bookType, type: 'array' });
-    handler.emit('save', [...new Uint8Array(buffer)]);
+    handler.emit('save', { content: [...new Uint8Array(buffer)], requestId });
 }
 
 export async function exportSaveAs(
@@ -461,28 +507,32 @@ export async function exportSaveAs(
     targetExt: string,
     csvEncoding: CsvEncoding = 'utf8',
     csvDelimiter: string = ',',
+    requestId?: string,
 ) {
     const ext = targetExt.replace('.', '').toLowerCase();
     const sheets = spreadSheet.getData();
+    assertSpreadsheetState(sheets);
     if (ext === 'xlsx' || ext === 'xlsm') {
-        await exportWithExcelJs(sheets, { saveAs: true, saveAsExt: ext });
+        await exportWithExcelJs(sheets, { saveAs: true, saveAsExt: ext, requestId });
         return;
     }
     if (ext === 'xls' || ext === 'ods') {
+        assertSheetJsExportBudget(sheets, ext);
         const wb = XLSX.utils.book_new();
         sheets.forEach((s, i) => {
             const ws = dataToSheetJs(s);
             XLSX.utils.book_append_sheet(wb, ws, s.name || `Sheet${i + 1}`);
         });
         const buf = XLSX.write(wb, { bookType: ext as XLSX.BookType, type: 'array' });
-        handler.emit('saveAs', { content: [...new Uint8Array(buf)], ext });
+        handler.emit('saveAs', { content: [...new Uint8Array(buf)], ext, requestId });
         return;
     }
     if (ext === 'csv' || ext === 'tsv') {
+        assertSheetJsExportBudget(sheets.slice(0, 1), ext);
         const fs = ext === 'tsv' ? '\t' : csvDelimiter;
         const csvContent = XLSX.utils.sheet_to_csv(dataToSheetJs(sheets[0]), { FS: fs });
         const bytes = encodeCsvText(csvContent, csvEncoding);
-        handler.emit('saveAs', { content: [...bytes], ext });
+        handler.emit('saveAs', { content: [...bytes], ext, requestId });
         return;
     }
     throw new Error(`Unsupported spreadsheet save format: ${ext || '(none)'}`);
@@ -497,19 +547,21 @@ export async function export_xlsx(
 ) {
     const ext = extName.replace('.', '').toLowerCase();
     const sheets = spreadSheet.getData();
+    assertSpreadsheetState(sheets);
 
     if (ext === 'xlsx' || ext === 'xlsm' || options?.saveAs) {
-        await exportWithExcelJs(sheets, options?.saveAs ? { saveAs: true } : undefined);
+        await exportWithExcelJs(sheets, options);
         return;
     }
     if (ext === 'xls' || ext === 'ods') {
-        exportWithSheetJs(sheets, ext);
+        exportWithSheetJs(sheets, ext, options?.requestId);
         return;
     }
     if (ext === 'csv' || ext === 'tsv') {
+        assertSheetJsExportBudget(sheets.slice(0, 1), ext);
         const fs = ext === 'tsv' ? '\t' : csvDelimiter;
         const csvContent = XLSX.utils.sheet_to_csv(dataToSheetJs(sheets[0]), { FS: fs });
         const bytes = encodeCsvText(csvContent, csvEncoding);
-        handler.emit('save', [...bytes]);
+        handler.emit('save', { content: [...bytes], requestId: options?.requestId });
     }
 }

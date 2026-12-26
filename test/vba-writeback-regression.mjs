@@ -19,7 +19,7 @@ if (process.platform !== 'win32') {
 
 const root = resolve(import.meta.dirname, '..');
 const helper = resolve(root, 'bin/win32-x64/excel-ai-vba-writeback.exe');
-const fixture = resolve(root, 'test/fixtures/DemoExcelUserForm.xlsm');
+const fixture = resolve(process.env.EXCEL_VBA_SYNTHETIC_FIXTURE || resolve(root, 'test/fixtures/DemoExcelUserForm.xlsm'));
 const temp = mkdtempSync(join(tmpdir(), 'excel-ai-vba-writeback-test-'));
 const workbook = join(temp, 'roundtrip.xlsm');
 let requestIndex = 0;

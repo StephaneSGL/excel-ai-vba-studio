@@ -102,6 +102,7 @@ interface StudioProject {
 
 interface WebviewMessage {
 	type?: unknown;
+	generation?: unknown;
 	file?: unknown;
 	source?: unknown;
 	kind?: unknown;
@@ -117,9 +118,16 @@ interface WebviewMessage {
 	control?: unknown;
 }
 
+interface StudioContext {
+	readonly context: ExportContext;
+	readonly generation: number;
+	readonly cancellationToken: vscode.CancellationToken;
+}
+
 type DesignWorkbookHandler = (
 	workbookUri: vscode.Uri,
-	operations: VbaDesignOperation[]
+	operations: VbaDesignOperation[],
+	cancellationToken?: vscode.CancellationToken
 ) => Promise<VbaDesignToolResult>;
 
 type OpenExcelHandler = (
@@ -340,8 +348,12 @@ export class VbaStudioPanel implements vscode.Disposable {
 	private readonly disposables: vscode.Disposable[] = [];
 	private panel: vscode.WebviewPanel | undefined;
 	private currentContext: ExportContext | undefined;
+	private contextCancellation = new vscode.CancellationTokenSource();
+	private contextGeneration = 0;
+	private projectBuildVersion = 0;
+	private actionInProgress = false;
 	private componentFiles = new Map<string, string>();
-	private savingFile: string | undefined;
+	private readonly savingFiles = new Set<string>();
 
 	constructor(
 		private readonly outputChannel: vscode.OutputChannel,
@@ -366,6 +378,8 @@ export class VbaStudioPanel implements vscode.Disposable {
 	}
 
 	dispose(): void {
+		this.contextCancellation.cancel();
+		this.contextCancellation.dispose();
 		this.panel?.dispose();
 		for (const disposable of this.disposables) {
 			disposable.dispose();
@@ -402,7 +416,13 @@ export class VbaStudioPanel implements vscode.Disposable {
 	}
 
 	async open(context: ExportContext): Promise<void> {
+		this.contextCancellation.cancel();
+		this.contextCancellation.dispose();
+		this.contextCancellation = new vscode.CancellationTokenSource();
+		this.contextGeneration++;
 		this.currentContext = context;
+		this.componentFiles.clear();
+		const session = this.captureContext();
 		if (!this.panel) {
 			this.panel = vscode.window.createWebviewPanel(
 				'excelAiVbaStudio.vbaStudio',
@@ -416,6 +436,9 @@ export class VbaStudioPanel implements vscode.Disposable {
 			);
 			this.panel.onDidDispose(
 				() => {
+					this.contextCancellation.cancel();
+					this.contextCancellation.dispose();
+					this.contextGeneration++;
 					this.panel = undefined;
 					this.currentContext = undefined;
 					this.componentFiles.clear();
@@ -426,7 +449,7 @@ export class VbaStudioPanel implements vscode.Disposable {
 			// Register the receiver before loading HTML: the webview posts `ready`
 			// immediately and fast machines could otherwise lose that first message.
 			this.panel.webview.onDidReceiveMessage(
-				message => this.handleMessage(message as WebviewMessage),
+				message => this.runInBackground('Action VBA Studio', this.handleMessage(message as WebviewMessage)),
 				undefined,
 				this.disposables
 			);
@@ -437,7 +460,33 @@ export class VbaStudioPanel implements vscode.Disposable {
 			)}`;
 			this.panel.reveal(vscode.ViewColumn.Active, false);
 		}
-		await this.postProject();
+		await this.postProject(undefined, session);
+	}
+
+	private captureContext(): StudioContext | undefined {
+		return this.currentContext
+			? {
+				context: this.currentContext,
+				generation: this.contextGeneration,
+				cancellationToken: this.contextCancellation.token
+			}
+			: undefined;
+	}
+
+	private isCurrentContext(session: StudioContext | undefined): boolean {
+		return !!session && session.context === this.currentContext &&
+			session.generation === this.contextGeneration &&
+			!session.cancellationToken.isCancellationRequested;
+	}
+
+	private assertCurrentContext(session: StudioContext | undefined): asserts session is StudioContext {
+		if (!this.isCurrentContext(session)) {
+			throw new Error('Le projet VBA a changé. Relancez cette action depuis le classeur affiché.');
+		}
+	}
+
+	private sourceKey(sourcePath: string): string {
+		return path.resolve(sourcePath).toLocaleLowerCase('en-US');
 	}
 
 	private async readManifest(context: ExportContext): Promise<VbaManifest> {
@@ -496,11 +545,12 @@ export class VbaStudioPanel implements vscode.Disposable {
 		}
 	}
 
-	private async buildProject(): Promise<StudioProject | undefined> {
-		const context = this.currentContext;
-		if (!context) {
+	private async buildProject(session = this.captureContext()): Promise<StudioProject | undefined> {
+		if (!this.isCurrentContext(session)) {
 			return undefined;
 		}
+		const { context } = session;
+		const buildVersion = ++this.projectBuildVersion;
 		await assertOwnedDirectory(
 			context.paths.vbaDirectory,
 			context.paths.outputDirectory
@@ -519,7 +569,7 @@ export class VbaStudioPanel implements vscode.Disposable {
 				])
 		);
 		const components: StudioComponent[] = [];
-		this.componentFiles.clear();
+		const componentFiles = new Map<string, string>();
 		for (const sourcePath of sourceFiles) {
 			await assertNoReparsePointChain(
 				sourcePath,
@@ -553,7 +603,7 @@ export class VbaStudioPanel implements vscode.Disposable {
 				]
 			};
 			components.push(component);
-			this.componentFiles.set(file, sourcePath);
+			componentFiles.set(file, sourcePath);
 		}
 
 		const workbookRecord = asRecord(workbookData.workbook) || {};
@@ -736,6 +786,10 @@ export class VbaStudioPanel implements vscode.Disposable {
 			})),
 			workbookRecord.vba
 		);
+		if (!this.isCurrentContext(session) || buildVersion !== this.projectBuildVersion) {
+			return undefined;
+		}
+		this.componentFiles = componentFiles;
 		return {
 			workbookName,
 			workbookPath: context.workbookUri.fsPath,
@@ -751,14 +805,16 @@ export class VbaStudioPanel implements vscode.Disposable {
 		};
 	}
 
-	private async postProject(selectFile?: string): Promise<void> {
-		if (!this.panel) {
+	private async postProject(selectFile?: string, session = this.captureContext()): Promise<void> {
+		if (!this.panel || !this.isCurrentContext(session)) {
 			return;
 		}
-		const project = await this.buildProject();
-		if (project) {
+		const panel = this.panel;
+		const project = await this.buildProject(session);
+		if (project && this.panel === panel && this.isCurrentContext(session)) {
 			await this.panel.webview.postMessage({
 				type: 'project',
+				generation: session.generation,
 				project,
 				selectFile
 			});
@@ -766,17 +822,43 @@ export class VbaStudioPanel implements vscode.Disposable {
 	}
 
 	private async handleMessage(message: WebviewMessage): Promise<void> {
+		if (!message || typeof message !== 'object') {
+			return;
+		}
+		if (message.type === 'ready') {
+			await this.postProject();
+			return;
+		}
+		const session = this.captureContext();
+		if (!session || message.generation !== session.generation) {
+			return;
+		}
+		if (this.actionInProgress) {
+			await this.postStatus('info', 'Une action VBA est déjà en cours. Réessayez après sa fin.', session);
+			return;
+		}
+		this.actionInProgress = true;
+		try {
+			await this.dispatchMessage(message, session);
+		} catch (error) {
+			await this.postStatus('error', errorMessage(error), session);
+		} finally {
+			this.actionInProgress = false;
+		}
+	}
+
+	private async dispatchMessage(message: WebviewMessage, session: StudioContext): Promise<void> {
+		this.assertCurrentContext(session);
 		const type = typeof message.type === 'string' ? message.type : '';
 		switch (type) {
-			case 'ready':
 			case 'reload':
-				await this.postProject();
+				await this.postProject(undefined, session);
 				return;
 			case 'save':
-				await this.saveSource(message.file, message.source);
+				await this.saveSource(message.file, message.source, session);
 				return;
 			case 'create':
-				await this.createComponent(message.kind);
+				await this.createComponent(message.kind, session);
 				return;
 			case 'openFile':
 				await this.openSourceFile(message.file);
@@ -785,22 +867,22 @@ export class VbaStudioPanel implements vscode.Disposable {
 				await this.askCopilot();
 				return;
 			case 'assignFormButton':
-				await this.assignMacro(message, false);
+				await this.assignMacro(message, false, session);
 				return;
 			case 'bindActiveX':
-				await this.assignMacro(message, true);
+				await this.assignMacro(message, true, session);
 				return;
 			case 'createActiveX':
-				await this.createWorksheetActiveXControl();
+				await this.createWorksheetActiveXControl(session);
 				return;
 			case 'addVisualControl':
-				await this.addVisualControl(message);
+				await this.addVisualControl(message, session);
 				return;
 			case 'updateVisualControl':
-				await this.updateVisualControl(message);
+				await this.updateVisualControl(message, session);
 				return;
 			case 'setUserFormEvent':
-				await this.setUserFormEvent(message);
+				await this.setUserFormEvent(message, session);
 				return;
 			case 'openExcel':
 				if (this.currentContext) {
@@ -815,34 +897,42 @@ export class VbaStudioPanel implements vscode.Disposable {
 		}
 	}
 
-	private async saveSource(fileValue: unknown, sourceValue: unknown): Promise<void> {
+	private async saveSource(
+		fileValue: unknown,
+		sourceValue: unknown,
+		session = this.captureContext()
+	): Promise<void> {
+		this.assertCurrentContext(session);
+		const { context } = session;
 		const file = typeof fileValue === 'string' ? fileValue : '';
 		const source = typeof sourceValue === 'string' ? sourceValue : '';
 		const sourcePath = this.componentFiles.get(file);
-		if (!sourcePath || !this.currentContext) {
-			await this.postStatus('error', 'Ce composant ne peut pas être enregistré.');
+		if (!sourcePath) {
+			await this.postStatus('error', 'Ce composant ne peut pas être enregistré.', session);
 			return;
 		}
 		if (source.length > MAX_SOURCE_CHARACTERS) {
 			await this.postStatus(
 				'error',
-				'Le module dépasse la limite de 2 000 000 de caractères.'
+				'Le module dépasse la limite de 2 000 000 de caractères.', session
 			);
 			return;
 		}
 		await assertNoReparsePointChain(
 			sourcePath,
-			this.currentContext.paths.vbaDirectory
+			context.paths.vbaDirectory
 		);
-		if (!pathIsInside(sourcePath, this.currentContext.paths.vbaDirectory)) {
+		this.assertCurrentContext(session);
+		if (!pathIsInside(sourcePath, context.paths.vbaDirectory)) {
 			throw new Error('Le module demandé sort du projet VBA.');
 		}
 		const uri = vscode.Uri.file(sourcePath);
 		const document = await vscode.workspace.openTextDocument(uri);
+		this.assertCurrentContext(session);
 		if (document.isDirty && document.getText() !== source) {
 			await this.postStatus(
 				'error',
-				'Ce fichier contient déjà des modifications non enregistrées dans VS Code. Enregistrez-les ou rechargez le studio.'
+				'Ce fichier contient déjà des modifications non enregistrées dans VS Code. Enregistrez-les ou rechargez le studio.', session
 			);
 			return;
 		}
@@ -853,64 +943,76 @@ export class VbaStudioPanel implements vscode.Disposable {
 			new vscode.Range(0, 0, lastLine.lineNumber, lastLine.text.length),
 			source
 		);
-		this.savingFile = file;
+		this.savingFiles.add(this.sourceKey(sourcePath));
 		try {
 			const applied = await vscode.workspace.applyEdit(edit);
-			if (!applied || !(await document.save())) {
+			this.assertCurrentContext(session);
+			if (!applied || document.getText() !== source || !(await document.save())) {
 				throw new Error('VS Code a refusé l’enregistrement du module.');
 			}
-		} catch (error) {
-			await this.postStatus(
-				'error',
-				`Enregistrement du fichier refusé : ${(error as Error).message}`
-			);
-			this.savingFile = undefined;
-			return;
-		}
-		try {
+			this.assertCurrentContext(session);
+			if (document.isDirty || document.getText() !== source) {
+				throw new Error('Le module a été modifié pendant son enregistrement. Rechargez le studio avant la réinjection.');
+			}
 			const result = await this.writebackService.applySource(
-				this.currentContext,
+				context,
 				file,
-				source
+				source,
+				undefined,
+				session.cancellationToken
 			);
 			await this.postStatus(
 				'saved',
 				result.changed
 					? `${file} enregistré et réinjecté dans le classeur.`
-					: `${file} déjà synchronisé avec le classeur.`
+					: `${file} déjà synchronisé avec le classeur.`, session, { file, source }
 			);
 		} catch (error) {
 			await this.postStatus(
 				'error',
-				`Fichier enregistré, mais réinjection refusée : ${(error as Error).message}`
+				`Enregistrement ou réinjection refusé : ${(error as Error).message}`, session
 			);
 		} finally {
-			this.savingFile = undefined;
+			this.savingFiles.delete(this.sourceKey(sourcePath));
 		}
 	}
 
 	private async applyDesignerOperations(
 		operations: VbaDesignOperation[],
-		successMessage: string
+		successMessage: string,
+		session: StudioContext
 	): Promise<void> {
-		const context = this.currentContext;
-		if (!context) {
-			return;
-		}
+		const { context } = session;
 		try {
-			await this.postStatus('info', 'Transaction VBA Designer en cours…');
-			await this.designWorkbook(context.workbookUri, operations);
-			await this.postProject();
-			await this.postStatus('saved', successMessage);
+			this.assertCurrentContext(session);
+			await this.postStatus('info', 'Transaction VBA Designer en cours…', session);
+			this.assertCurrentContext(session);
+			const result = await this.designWorkbook(context.workbookUri, operations, session.cancellationToken);
+			// A completed native transaction remains successful even if the user
+			// switched projects while it ran. Never refresh or mark the new one saved.
+			await this.postStatus('saved', successMessage, session);
+			if (result.contextRefreshWarning) {
+				await this.postStatus('info', result.contextRefreshWarning, session);
+			} else {
+				await this.refreshAfterMutation(undefined, session);
+			}
 		} catch (error) {
 			await this.postStatus(
 				'error',
-				`Transaction refusée : ${(error as Error).message}`
+				`Transaction refusée : ${(error as Error).message}`, session
 			);
 		}
 	}
 
-	private async addVisualControl(message: WebviewMessage): Promise<void> {
+	private async refreshAfterMutation(selectFile: string | undefined, session: StudioContext): Promise<void> {
+		try {
+			await this.postProject(selectFile, session);
+		} catch (error) {
+			await this.postStatus('info', `Classeur mis à jour ; actualisation du panneau impossible : ${errorMessage(error)}. Cliquez sur Recharger.`, session);
+		}
+	}
+
+	private async addVisualControl(message: WebviewMessage, session: StudioContext): Promise<void> {
 		try {
 			const formName = designerIdentifier(message.formName, 'formName');
 			const raw = asRecord(message.control);
@@ -940,14 +1042,14 @@ export class VbaStudioPanel implements vscode.Disposable {
 			};
 			await this.applyDesignerOperations(
 				[{ kind: 'addUserFormControl', formName, control }],
-				`Contrôle ${formName}.${control.name} créé et vérifié.`
+				`Contrôle ${formName}.${control.name} créé et vérifié.`, session
 			);
 		} catch (error) {
-			await this.postStatus('error', (error as Error).message);
+			await this.postStatus('error', (error as Error).message, session);
 		}
 	}
 
-	private async updateVisualControl(message: WebviewMessage): Promise<void> {
+	private async updateVisualControl(message: WebviewMessage, session: StudioContext): Promise<void> {
 		try {
 			const formName = designerIdentifier(message.formName, 'formName');
 			const name = designerIdentifier(message.controlName, 'controlName');
@@ -1000,14 +1102,14 @@ export class VbaStudioPanel implements vscode.Disposable {
 			}
 			await this.applyDesignerOperations(
 				[{ kind: 'updateUserFormControl', formName, name, changes }],
-				`Contrôle ${formName}.${name} mis à jour et vérifié.`
+				`Contrôle ${formName}.${name} mis à jour et vérifié.`, session
 			);
 		} catch (error) {
-			await this.postStatus('error', (error as Error).message);
+			await this.postStatus('error', (error as Error).message, session);
 		}
 	}
 
-	private async setUserFormEvent(message: WebviewMessage): Promise<void> {
+	private async setUserFormEvent(message: WebviewMessage, session: StudioContext): Promise<void> {
 		try {
 			const formName = designerIdentifier(message.formName, 'formName');
 			const objectName = designerIdentifier(message.objectName, 'objectName');
@@ -1028,7 +1130,7 @@ export class VbaStudioPanel implements vscode.Disposable {
 					'Remplacer'
 				);
 				if (confirmation !== 'Remplacer') {
-					await this.postStatus('info', 'Remplacement du gestionnaire annulé.');
+					await this.postStatus('info', 'Remplacement du gestionnaire annulé.', session);
 					return;
 				}
 			}
@@ -1043,16 +1145,17 @@ export class VbaStudioPanel implements vscode.Disposable {
 						replaceExisting
 					}
 				],
-				`Gestionnaire ${formName}.${objectName}_${eventName} affecté et vérifié.`
+				`Gestionnaire ${formName}.${objectName}_${eventName} affecté et vérifié.`, session
 			);
 		} catch (error) {
-			await this.postStatus('error', (error as Error).message);
+			await this.postStatus('error', (error as Error).message, session);
 		}
 	}
 
 	private async assignMacro(
 		message: WebviewMessage,
-		activeX: boolean
+		activeX: boolean,
+		session: StudioContext
 	): Promise<void> {
 		const sheetName =
 			typeof message.sheetName === 'string' ? message.sheetName : '';
@@ -1060,7 +1163,8 @@ export class VbaStudioPanel implements vscode.Disposable {
 			typeof message.controlName === 'string' ? message.controlName : '';
 		const macroName =
 			typeof message.macroName === 'string' ? message.macroName : '';
-		const project = await this.buildProject();
+		const project = await this.buildProject(session);
+		this.assertCurrentContext(session);
 		if (!project || !sheetName || !controlName || !macroName) {
 			await this.postStatus('error', 'Affectation de macro incomplète.');
 			return;
@@ -1100,6 +1204,7 @@ export class VbaStudioPanel implements vscode.Disposable {
 			{ modal: true },
 			'Appliquer'
 		);
+		this.assertCurrentContext(session);
 		if (confirmed !== 'Appliquer') {
 			return;
 		}
@@ -1121,12 +1226,13 @@ export class VbaStudioPanel implements vscode.Disposable {
 			],
 			activeX
 				? `${sheetName}.${controlName} lié à ${macroName}.`
-				: `${sheetName}.${controlName} affecté à ${macroName}.`
+				: `${sheetName}.${controlName} affecté à ${macroName}.`, session
 		);
 	}
 
-	private async createWorksheetActiveXControl(): Promise<void> {
-		const project = await this.buildProject();
+	private async createWorksheetActiveXControl(session: StudioContext): Promise<void> {
+		const project = await this.buildProject(session);
+		this.assertCurrentContext(session);
 		if (!project || !project.worksheetNames.length) {
 			await this.postStatus('error', 'Aucune feuille Excel disponible.');
 			return;
@@ -1134,6 +1240,7 @@ export class VbaStudioPanel implements vscode.Disposable {
 		const sheetName = await vscode.window.showQuickPick(project.worksheetNames, {
 			placeHolder: 'Feuille recevant le contrôle ActiveX'
 		});
+		this.assertCurrentContext(session);
 		if (!sheetName) {
 			return;
 		}
@@ -1157,7 +1264,7 @@ export class VbaStudioPanel implements vscode.Disposable {
 		const customProgIds = vscode.workspace
 			.getConfiguration(
 				'excelAiVbaStudio',
-				this.currentContext?.workbookUri
+				session.context.workbookUri
 			)
 			.get<string[]>('allowedCustomActiveXProgIds', []);
 		const controlChoice = await vscode.window.showQuickPick(
@@ -1175,6 +1282,7 @@ export class VbaStudioPanel implements vscode.Disposable {
 			],
 			{ placeHolder: 'Type de contrôle ActiveX' }
 		);
+		this.assertCurrentContext(session);
 		if (!controlChoice) {
 			return;
 		}
@@ -1190,6 +1298,7 @@ export class VbaStudioPanel implements vscode.Disposable {
 					? undefined
 					: 'Identifiant VBA attendu, 31 caractères maximum.'
 		});
+		this.assertCurrentContext(session);
 		if (!name) {
 			return;
 		}
@@ -1201,6 +1310,7 @@ export class VbaStudioPanel implements vscode.Disposable {
 					? 'Ouvrir'
 					: ''
 		});
+		this.assertCurrentContext(session);
 		if (caption === undefined) {
 			return;
 		}
@@ -1243,6 +1353,7 @@ export class VbaStudioPanel implements vscode.Disposable {
 				],
 				{ placeHolder: 'Macro appelée au clic' }
 			);
+			this.assertCurrentContext(session);
 			if (!macroChoice) {
 				return;
 			}
@@ -1260,26 +1371,26 @@ export class VbaStudioPanel implements vscode.Disposable {
 			{ modal: true },
 			'Créer'
 		);
+		this.assertCurrentContext(session);
 		if (confirmed !== 'Créer') {
 			return;
 		}
 		await this.applyDesignerOperations(
 			operations,
-			`Contrôle ActiveX ${sheetName}.${name} créé et vérifié.`
+			`Contrôle ActiveX ${sheetName}.${name} créé et vérifié.`, session
 		);
 	}
 
-	private async createComponent(kindValue: unknown): Promise<void> {
-		const context = this.currentContext;
-		if (!context) {
-			return;
-		}
+	private async createComponent(kindValue: unknown, session: StudioContext): Promise<void> {
+		this.assertCurrentContext(session);
+		const { context } = session;
 		const kind =
 			kindValue === 'class' || kindValue === 'userform'
 				? kindValue
 				: 'module';
 		if (kind === 'userform') {
-			const project = await this.buildProject();
+			const project = await this.buildProject(session);
+			this.assertCurrentContext(session);
 			const existingNames = new Set(
 				(project?.categories.flatMap(category => category.components) || []).map(
 					component => component.name.toLocaleLowerCase('en-US')
@@ -1297,6 +1408,7 @@ export class VbaStudioPanel implements vscode.Disposable {
 						? undefined
 						: 'Identifiant VBA attendu, 31 caractères maximum.'
 			});
+			this.assertCurrentContext(session);
 			if (!name) {
 				return;
 			}
@@ -1304,6 +1416,7 @@ export class VbaStudioPanel implements vscode.Disposable {
 				title: 'Titre du UserForm',
 				value: name
 			});
+			this.assertCurrentContext(session);
 			if (caption === undefined) {
 				return;
 			}
@@ -1318,7 +1431,7 @@ export class VbaStudioPanel implements vscode.Disposable {
 						source: 'Option Explicit'
 					}
 				],
-				`${name} créé avec son designer et son flux .frx.`
+				`${name} créé avec son designer et son flux .frx.`, session
 			);
 			return;
 		}
@@ -1346,6 +1459,7 @@ export class VbaStudioPanel implements vscode.Disposable {
 		}
 		const sourcePath = path.join(context.paths.vbaDirectory, file);
 		await assertNoReparsePointChain(sourcePath, context.paths.vbaDirectory);
+		this.assertCurrentContext(session);
 		await fs.promises.writeFile(
 			sourcePath,
 			componentTemplate(kind, name),
@@ -1355,21 +1469,23 @@ export class VbaStudioPanel implements vscode.Disposable {
 			}
 		);
 		try {
+			this.assertCurrentContext(session);
 			await this.writebackService.prepare(context);
 			const source = await fs.promises.readFile(sourcePath, 'utf8');
-			const result = await this.writebackService.applySource(context, file, source);
-			await this.postProject(file);
+			this.assertCurrentContext(session);
+			const result = await this.writebackService.applySource(context, file, source, undefined, session.cancellationToken);
+			await this.refreshAfterMutation(file, session);
 			await this.postStatus(
 				'saved',
 				result.changed
 					? `${file} créé et réinjecté dans le classeur.`
-					: `${file} créé — déjà synchronisé.`
+					: `${file} créé — déjà synchronisé.`, session
 			);
 		} catch (error) {
-			await this.postProject(file);
+			await this.refreshAfterMutation(file, session);
 			await this.postStatus(
 				'error',
-				`${file} créé dans VS Code, mais non réinjecté : ${(error as Error).message}`
+				`${file} créé dans VS Code, mais non réinjecté : ${(error as Error).message}`, session
 			);
 		}
 	}
@@ -1416,21 +1532,23 @@ export class VbaStudioPanel implements vscode.Disposable {
 	private async handleExternalDocumentChange(
 		document: vscode.TextDocument
 	): Promise<void> {
-		const context = this.currentContext;
+		const session = this.captureContext();
+		const context = session?.context;
 		if (
 			!this.panel ||
-			!context ||
+			!context || !session ||
 			document.uri.scheme !== 'file' ||
 			!pathIsInside(document.uri.fsPath, context.paths.vbaDirectory)
 		) {
 			return;
 		}
 		const file = path.basename(document.uri.fsPath);
-		if (!this.componentFiles.has(file) || this.savingFile === file) {
+		if (!this.componentFiles.has(file) || this.savingFiles.has(this.sourceKey(document.uri.fsPath))) {
 			return;
 		}
 		await this.panel.webview.postMessage({
 			type: 'sourceChanged',
+			generation: session.generation,
 			file,
 			source: document.getText()
 		});
@@ -1439,7 +1557,8 @@ export class VbaStudioPanel implements vscode.Disposable {
 	private async handleExternalDocumentSave(
 		document: vscode.TextDocument
 	): Promise<void> {
-		const context = this.currentContext;
+		const session = this.captureContext();
+		const context = session?.context;
 		if (
 			!this.panel ||
 			!context ||
@@ -1451,12 +1570,13 @@ export class VbaStudioPanel implements vscode.Disposable {
 		const file = path.basename(document.uri.fsPath);
 		const extension = path.extname(file).toLocaleLowerCase('en-US');
 		if (
-			this.savingFile === file ||
+			this.savingFiles.has(this.sourceKey(document.uri.fsPath)) ||
 			!SOURCE_EXTENSIONS.has(extension) ||
 			extension === '.txt'
 		) {
 			return;
 		}
+		const source = document.getText();
 		try {
 			if (!this.componentFiles.has(file)) {
 				if (extension === '.frm') {
@@ -1466,24 +1586,30 @@ export class VbaStudioPanel implements vscode.Disposable {
 				}
 				await this.writebackService.prepare(context);
 			}
+			this.assertCurrentContext(session);
+			if (document.isDirty || document.getText() !== source) {
+				throw new Error('Le module a changé après sa sauvegarde. Enregistrez la nouvelle version avant la réinjection.');
+			}
 			const result = await this.writebackService.applySource(
 				context,
 				file,
-				document.getText()
+				source,
+				undefined,
+				session.cancellationToken
 			);
 			if (!this.componentFiles.has(file)) {
-				await this.postProject(file);
+				await this.refreshAfterMutation(file, session);
 			}
 			await this.postStatus(
 				'saved',
 				result.changed
 					? `${file} réinjecté automatiquement dans le classeur.`
-					: `${file} déjà synchronisé avec le classeur.`
+					: `${file} déjà synchronisé avec le classeur.`, session, { file, source }
 			);
 		} catch (error) {
 			await this.postStatus(
 				'error',
-				`Réinjection automatique refusée : ${errorMessage(error)}`
+				`Réinjection automatique refusée : ${errorMessage(error)}`, session
 			);
 		}
 	}
@@ -1504,12 +1630,20 @@ export class VbaStudioPanel implements vscode.Disposable {
 
 	private async postStatus(
 		status: 'saved' | 'error' | 'info',
-		message: string
+		message: string,
+		session = this.captureContext(),
+		savedSource?: { file: string; source: string }
 	): Promise<void> {
+		if (!this.isCurrentContext(session)) {
+			this.outputChannel.appendLine(`[vba studio] ${session?.context.workbookUri.fsPath || ''} : ${message}`);
+			return;
+		}
 		await this.panel?.webview.postMessage({
 			type: 'status',
+			generation: session.generation,
 			status,
-			message
+			message,
+			...savedSource
 		});
 	}
 
@@ -1712,11 +1846,15 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
 (() => {
   const vscode = acquireVsCodeApi();
   const state = {
+    generation: null,
     project: null,
     selected: null,
     dirty: false,
     viewMode: 'code',
     selectedDesignControl: null
+  };
+  const sendMessage = (message, generation = state.generation) => {
+    if (generation === state.generation) vscode.postMessage({ ...message, generation });
   };
   const tree = document.getElementById('tree');
   const properties = document.getElementById('properties');
@@ -1790,6 +1928,7 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
   }
 
   function renderControls(project) {
+    const generation = state.generation;
     const graph = project.interactions;
     const macroOptions = graph.macros.map(macro =>
       '<option value="' + escapeText(macro.qualifiedName) + '">' +
@@ -1855,12 +1994,12 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
           setStatus('Choisissez une macro.', 'error');
           return;
         }
-        vscode.postMessage({
+        sendMessage({
           type: relationship.kind === 'activeX' ? 'bindActiveX' : 'assignFormButton',
           sheetName: relationship.sheetName,
           controlName: relationship.controlName,
           macroName
-        });
+        }, generation);
       })
     );
     controlsView.querySelectorAll('.simulate-flow').forEach(button =>
@@ -1975,6 +2114,7 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
   }
 
   function renderFormEventInspector(form, component) {
+    const generation = state.generation;
     const host = document.getElementById('designer-inspector-body');
     if (!host) return;
     host.innerHTML =
@@ -2006,18 +2146,19 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
     };
     eventNameInput.onchange = refresh;
     document.getElementById('apply-event').onclick = () =>
-      vscode.postMessage({
+      sendMessage({
         type: 'setUserFormEvent',
         formName: form.name,
         objectName: 'UserForm',
         eventName: eventNameInput.value.trim(),
         procedureSource: eventSource.value,
         replaceExisting: replaceEvent.checked
-      });
+      }, generation);
     refresh();
   }
 
   function renderDesignerInspector(form, control, component) {
+    const generation = state.generation;
     const host = document.getElementById('designer-inspector-body');
     if (!host || !control) return;
     const hasCaption = captionControlTypes.has(control.type);
@@ -2064,12 +2205,12 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
       if (hasCaption) changes.caption = document.getElementById('d-caption').value;
       const tabIndex = document.getElementById('d-tabindex').value;
       if (tabIndex !== '') changes.tabIndex = Number(tabIndex);
-      vscode.postMessage({
+      sendMessage({
         type: 'updateVisualControl',
         formName: form.name,
         controlName: control.name,
         changes
-      });
+      }, generation);
     };
 
     const eventNameInput = document.getElementById('d-event');
@@ -2088,14 +2229,14 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
     eventNameInput.onchange = refreshEventEditor;
     document.getElementById('apply-event').onclick = () => {
       const eventName = eventNameInput.value.trim();
-      vscode.postMessage({
+      sendMessage({
         type: 'setUserFormEvent',
         formName: form.name,
         objectName: control.name,
         eventName,
         procedureSource: eventSource.value,
         replaceExisting: replaceEvent.checked
-      });
+      }, generation);
     };
     refreshEventEditor();
   }
@@ -2109,6 +2250,7 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
   }
 
   function bindDesignerDrag(form, component) {
+    const generation = state.generation;
     designerView.querySelectorAll('.design-control').forEach(element => {
       const control = form.controls.find(item => item.name === element.dataset.name);
       if (!control) return;
@@ -2149,12 +2291,12 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
                 left: Number.parseFloat(element.style.left),
                 top: Number.parseFloat(element.style.top)
               };
-          vscode.postMessage({
+          sendMessage({
             type: 'updateVisualControl',
             formName: form.name,
             controlName: control.name,
             changes
-          });
+          }, generation);
         };
         window.addEventListener('pointermove', move);
         window.addEventListener('pointerup', up, { once: true });
@@ -2163,6 +2305,7 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
   }
 
   function renderDesigner(component) {
+    const generation = state.generation;
     const form = state.project?.userForms?.find(
       candidate => candidate.name.toLowerCase() === component.name.toLowerCase()
     );
@@ -2201,7 +2344,7 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
         const name = nextControlName(type, form.controls);
         const size = defaultControlSize(type);
         const offset = 12 + (form.controls.length % 8) * 8;
-        vscode.postMessage({
+        sendMessage({
           type: 'addVisualControl',
           formName: form.name,
           control: {
@@ -2213,7 +2356,7 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
             height: size[1],
             caption: captionControlTypes.has(type) ? name : ''
           }
-        });
+        }, generation);
       })
     );
     document.getElementById('form-events').onclick = () => {
@@ -2257,6 +2400,8 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
   }
 
   function renderProject(project, selectFile) {
+    const unsaved = state.dirty && state.selected?.file
+      ? { file: state.selected.file, source: code.value } : null;
     state.project = project;
     document.getElementById('project-title').textContent = 'Projet - ' + project.projectName;
     document.getElementById('ai-status').textContent = 'Copilot : ' + project.sourceDirectory;
@@ -2279,10 +2424,19 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
       element.addEventListener('click', () => selectComponent(element.dataset.id))
     );
     objectSelect.onchange = () => selectComponent(objectSelect.value);
-    const target = selectFile && allComponents().find(component => component.file === selectFile);
+    const targetFile = unsaved?.file || selectFile;
+    const target = targetFile && allComponents().find(component => component.file === targetFile);
     const firstEditable = allComponents().find(component => component.editable);
     const first = target || firstEditable || allComponents()[0];
     if (first) selectComponent(first.id);
+    if (unsaved && state.selected?.file === unsaved.file) {
+      state.selected.source = unsaved.source;
+      code.value = unsaved.source;
+      state.dirty = true;
+      updateLines();
+      renderProcedures();
+      setStatus('Modifié — Ctrl+S');
+    }
     renderControls(project);
     showNotice(project.embeddedVba
       ? ''
@@ -2320,11 +2474,11 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
   };
   save.onclick = () => {
     if (!state.selected || !state.selected.file || !state.selected.editable) return;
-    vscode.postMessage({ type: 'save', file: state.selected.file, source: code.value });
+    sendMessage({ type: 'save', file: state.selected.file, source: code.value });
   };
   openFile.onclick = () => state.selected?.file &&
-    vscode.postMessage({ type: 'openFile', file: state.selected.file });
-  document.getElementById('reload').onclick = () => vscode.postMessage({ type: 'reload' });
+    sendMessage({ type: 'openFile', file: state.selected.file });
+  document.getElementById('reload').onclick = () => sendMessage({ type: 'reload' });
   controlsTab.onclick = () => setViewMode(
     state.viewMode === 'controls' ? 'code' : 'controls'
   );
@@ -2338,14 +2492,14 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
     setViewMode('designer');
   };
   document.getElementById('create-activex').onclick = () =>
-    vscode.postMessage({ type: 'createActiveX' });
+    sendMessage({ type: 'createActiveX' });
   document.getElementById('open-excel').onclick = () =>
-    vscode.postMessage({ type: 'openExcel' });
+    sendMessage({ type: 'openExcel' });
   document.getElementById('open-vbe').onclick = () =>
-    vscode.postMessage({ type: 'openVbe' });
-  document.getElementById('copilot').onclick = () => vscode.postMessage({ type: 'askCopilot' });
+    sendMessage({ type: 'openVbe' });
+  document.getElementById('copilot').onclick = () => sendMessage({ type: 'askCopilot' });
   document.querySelectorAll('.create').forEach(button =>
-    button.addEventListener('click', () => vscode.postMessage({ type: 'create', kind: button.dataset.kind }))
+    button.addEventListener('click', () => sendMessage({ type: 'create', kind: button.dataset.kind }))
   );
   window.addEventListener('keydown', event => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
@@ -2356,9 +2510,17 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
   window.addEventListener('message', event => {
     const message = event.data;
     if (message.type === 'project') {
+      if (!Number.isInteger(message.generation) || message.generation < state.generation) return;
+      if (message.generation !== state.generation) {
+        state.dirty = false;
+        state.selected = null;
+      }
+      state.generation = message.generation;
       renderProject(message.project, message.selectFile);
+    } else if (message.generation !== state.generation) {
+      return;
     } else if (message.type === 'status') {
-      if (message.status === 'saved') state.dirty = false;
+      if (message.status === 'saved' && state.selected?.file === message.file && code.value === message.source) state.dirty = false;
       setStatus(message.message, message.status);
     } else if (message.type === 'sourceChanged' && state.selected?.file === message.file) {
       if (state.dirty) {
@@ -2372,7 +2534,7 @@ button:focus-visible,select:focus-visible,textarea:focus-visible{outline:1px sol
       }
     }
   });
-  vscode.postMessage({ type: 'ready' });
+  sendMessage({ type: 'ready' });
 })();
 </script>
 </body>

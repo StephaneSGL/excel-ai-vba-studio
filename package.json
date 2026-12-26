@@ -1855,7 +1855,7 @@
     "validate:vba-designer": "node tools/validate-vba-designer.mjs",
     "validate:enterprise-security": "node tools/validate-enterprise-security.mjs",
     "test:package-signatures": "node test/package-signature-lock.mjs",
-    "test:security-remediations": "node test/ooxml-namespace-security-regression.mjs && node test/clipboard-html-security-regression.mjs && node test/run-native-zip-budget-regression.mjs && node test/editor-text-security-regression.mjs && node test/tool-mutation-consent.mjs && node test/workbook-target-save.mjs && node test/tool-mutation-service.mjs && node test/spreadsheet-resource-limits.mjs",
+    "test:security-remediations": "node test/ooxml-namespace-security-regression.mjs && node test/clipboard-html-security-regression.mjs && node test/run-native-zip-budget-regression.mjs && node test/editor-text-security-regression.mjs && node test/tool-mutation-consent.mjs && node test/workbook-target-save.mjs && node test/tool-mutation-service.mjs && node test/spreadsheet-resource-limits.mjs && node test/spreadsheet-expansion-security.mjs && node test/cfb-resource-limits.mjs && node test/mutation-dispatch-cancellation.mjs && node test/vba-studio-context-security.mjs && node test/webview-host-boundary-regression.mjs",
     "test:xlm-preflight": "node test/xlm-automation-preflight.mjs",
     "test:codeql-security": "node test/codeql-http-security-regression.mjs && node test/codeql-ui-core-security-regression.mjs && node test/pretty-data-security-regression.mjs",
     "test:vba-bootstrap": "node test/vba-bootstrap-integration.mjs",

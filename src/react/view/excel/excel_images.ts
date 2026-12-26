@@ -1,4 +1,5 @@
 import type * as ExcelJS from '@cweijan/exceljs';
+import { SpreadsheetBudget } from './spreadsheet_limits';
 
 export interface SheetImageAnchor {
     /** 0-based，可为小数（表示在单元格内的偏移） */
@@ -53,8 +54,9 @@ function base64ToBytes(base64: string): Uint8Array {
     return bytes;
 }
 
-export function mediaToSheetImageData(media: ImageMedia): { extension: 'jpeg' | 'png' | 'gif'; base64: string } | null {
+export function mediaToSheetImageData(media: ImageMedia, budget = new SpreadsheetBudget()): { extension: 'jpeg' | 'png' | 'gif'; base64: string } | null {
     if (media.base64) {
+        budget.metadataSize(media.base64.length);
         const dataUrl = media.base64.match(/^data:image\/(\w+);base64,(.+)$/i);
         if (dataUrl) {
             return {
@@ -74,6 +76,7 @@ export function mediaToSheetImageData(media: ImageMedia): { extension: 'jpeg' | 
             : raw instanceof ArrayBuffer
                 ? new Uint8Array(raw)
                 : new Uint8Array((raw as { buffer: ArrayBuffer }).buffer);
+        budget.metadataSize(4 * Math.ceil(bytes.byteLength / 3));
         return {
             extension: normalizeExtension(media.extension),
             base64: bytesToBase64(bytes),
@@ -107,6 +110,7 @@ function readImageAnchor(range: {
 export function readWorksheetImages(
     worksheet: ExcelJS.Worksheet,
     workbook: ExcelJS.Workbook,
+    budget = new SpreadsheetBudget(),
 ): SheetImage[] {
     const items = worksheet.getImages();
     const images: SheetImage[] = [];
@@ -115,7 +119,7 @@ export function readWorksheetImages(
         const imageId = Number(item.imageId);
         if (Number.isNaN(imageId)) continue;
         const media = workbook.getImage(imageId);
-        const payload = mediaToSheetImageData(media);
+        const payload = mediaToSheetImageData(media, budget);
         if (!payload) continue;
         const range = item.range;
         if (!range?.tl) continue;
@@ -133,13 +137,14 @@ export function readWorksheetImages(
 export function readWorksheetBackgroundImage(
     worksheet: ExcelJS.Worksheet,
     workbook: ExcelJS.Workbook,
+    budget = new SpreadsheetBudget(),
 ): SheetBackgroundImage | undefined {
     const bgId = worksheet.getBackgroundImageId();
     if (bgId == null || bgId === '') return undefined;
     const imageId = Number(bgId);
     if (Number.isNaN(imageId)) return undefined;
     const media = workbook.getImage(imageId);
-    const payload = mediaToSheetImageData(media);
+    const payload = mediaToSheetImageData(media, budget);
     if (!payload) return undefined;
     return {
         imageId,

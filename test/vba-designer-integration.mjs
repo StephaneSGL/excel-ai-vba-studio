@@ -34,7 +34,7 @@ if (process.platform !== 'win32') {
 const root = resolve(import.meta.dirname, '..');
 const engine = resolve(root, 'scripts/apply-vba-designer.ps1');
 const helper = resolve(root, 'bin/win32-x64/excel-ai-vba-writeback.exe');
-const fixture = resolve(root, 'test/fixtures/DemoExcelUserForm.xlsm');
+const fixture = resolve(process.env.EXCEL_VBA_SYNTHETIC_FIXTURE || resolve(root, 'test/fixtures/DemoExcelUserForm.xlsm'));
 const temporaryDirectory = mkdtempSync(
   join(tmpdir(), 'excel-ai-vba-designer-test-'),
 );

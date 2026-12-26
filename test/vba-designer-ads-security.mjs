@@ -26,7 +26,7 @@ const helperPath = join(
   'win32-x64',
   'excel-ai-vba-writeback.exe',
 );
-const fixturePath = join(root, 'test', 'fixtures', 'DemoExcelUserForm.xlsm');
+const fixturePath = resolve(process.env.EXCEL_VBA_SYNTHETIC_FIXTURE || join(root, 'test', 'fixtures', 'DemoExcelUserForm.xlsm'));
 const powerShell = join(
   process.env.SystemRoot || 'C:\\Windows',
   'System32',
