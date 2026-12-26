@@ -28,6 +28,7 @@ try {
       contents: [
         "export { default as Editor } from './src/react/view/excel/x-spreadsheet/component/editor.js';",
         "export * from './src/react/view/excel/x-spreadsheet/core/clipboard_html.js';",
+        "export { default as DataProxy } from './src/react/view/excel/x-spreadsheet/core/data_proxy.js';",
         "export { default as Font } from './src/react/view/excel/x-spreadsheet/component/toolbar/font.js';",
         "export { default as FontSize } from './src/react/view/excel/x-spreadsheet/component/toolbar/font_size.js';",
         "export { excelJsCellToStyle } from './src/react/view/excel/excel_styles.ts';",
@@ -80,6 +81,14 @@ try {
     }
     editor.cancel();
     document.body.replaceChildren();
+    const clipboard = new DataTransfer();
+    clipboard.setData('text/plain', 'A\t"two\nlines"\t\r\n');
+    const sheet = new UiSecurity.DataProxy('Clipboard');
+    checks.push(sheet.pasteFromText(clipboard.getData('text/plain')) === 'pasted',
+      sheet.rows.getCell(0, 1).text === 'two\nlines', sheet.rows.getCell(0, 2).text === '');
+    clipboard.setData('text/plain', '\t'.repeat(16_384));
+    checks.push(sheet.pasteFromText(clipboard.getData('text/plain')) === 'rejected',
+      sheet.rows.getCell(0, 0).text === 'A');
     const fontItem = new UiSecurity.Font();
     const fontSizeItem = new UiSecurity.FontSize();
     document.body.append(fontItem.el.el, fontSizeItem.el.el);
@@ -153,5 +162,6 @@ try {
       new Promise(resolve => setTimeout(resolve, 2000)),
     ]);
   }
-  await rm(directory, { recursive: true, force: true });
+  // Chromium helpers may finish flushing the temporary profile after parent exit.
+  await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
 }
