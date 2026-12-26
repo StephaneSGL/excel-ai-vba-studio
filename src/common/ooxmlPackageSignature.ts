@@ -1,6 +1,7 @@
 import { open, type FileHandle } from 'fs/promises';
 import { extname, posix } from 'path';
 import { inflateRaw } from 'zlib';
+import { portableMetadataPreservationIssue } from './portableMetadata';
 
 const MAX_ZIP_ENTRIES = 20_000;
 const MAX_CENTRAL_DIRECTORY_BYTES = 64 * 1024 * 1024;
@@ -959,34 +960,77 @@ export async function hasOoxmlPackageSignatureBytes(
     return inspectZipPackageSignature(await openZipPackage(createBufferReader(bytes)));
 }
 
-const PORTABLE_CONTENT_TYPES = new Set([
-    'application/vnd.openxmlformats-package.relationships+xml',
-    'application/xml',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml',
-    'application/vnd.openxmlformats-officedocument.theme+xml',
-    'application/vnd.openxmlformats-package.core-properties+xml',
-    'application/vnd.openxmlformats-officedocument.extended-properties+xml',
+const OFFICE_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+const SHEET_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+const SHEET_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.';
+const WORKBOOK = '/xl/workbook.xml';
+const WORKSHEET_PATH = /^\/xl\/worksheets\/sheet[1-9]\d*\.xml$/;
+const RELATIONSHIPS_TYPE = 'application/vnd.openxmlformats-package.relationships+xml';
+
+// Every internal part has exactly one permitted owner, role and content type.
+// This also disallows relationship cycles and alternate package entry points.
+const PORTABLE_PARTS = new Map<string, [string, string, string]>([
+    [WORKBOOK, ['/', OFFICE_REL + '/officeDocument', SHEET_TYPE + 'sheet.main+xml']],
+    ['/docProps/app.xml', ['/', OFFICE_REL + '/extended-properties', 'application/vnd.openxmlformats-officedocument.extended-properties+xml']],
+    ['/docProps/core.xml', ['/', 'http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties', 'application/vnd.openxmlformats-package.core-properties+xml']],
+    ['/xl/styles.xml', [WORKBOOK, OFFICE_REL + '/styles', SHEET_TYPE + 'styles+xml']],
+    ['/xl/sharedStrings.xml', [WORKBOOK, OFFICE_REL + '/sharedStrings', SHEET_TYPE + 'sharedStrings+xml']],
+    ['/xl/theme/theme1.xml', [WORKBOOK, OFFICE_REL + '/theme', 'application/vnd.openxmlformats-officedocument.theme+xml']],
+    ['/xl/calcChain.xml', [WORKBOOK, OFFICE_REL + '/calcChain', SHEET_TYPE + 'calcChain+xml']],
 ]);
 
-const PORTABLE_RELATIONSHIPS = new Set([
-    'http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument',
-    'http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet',
-    'http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles',
-    'http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings',
-    'http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme',
-    'http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain',
-    'http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties',
-    'http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties',
-    'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink',
-]);
+function portablePartRule(name: string): [string, string, string] | undefined {
+    if (WORKSHEET_PATH.test(name)) return [WORKBOOK, OFFICE_REL + '/worksheet', SHEET_TYPE + 'worksheet+xml'];
+    return PORTABLE_PARTS.get(name);
+}
 
-/** Deliberately excludes opaque objects that the fresh-workbook writer would drop. */
-function isPortablePartName(partName: string): boolean {
-    return /^\/(?:\[content_types\]\.xml|_rels\/\.rels|docprops\/(?:app|core)\.xml|xl\/(?:workbook|styles|sharedstrings|calcchain)\.xml|xl\/theme\/theme\d+\.xml|xl\/worksheets\/sheet\d+\.xml|xl\/_rels\/workbook\.xml\.rels|xl\/worksheets\/_rels\/sheet\d+\.xml\.rels)$/i.test(partName);
+async function portableGraphIssue(
+    zip: ZipPackage, types: ContentTypeTable, references: Map<string, Set<string>>,
+): Promise<string | undefined> {
+    const linked = new Set<string>();
+    for (const entry of zip.entries.values()) {
+        const name = entry.partName;
+        if (name === CONTENT_TYPES_PART) continue;
+        const type = effectiveContentType(types, name);
+        if (!name.endsWith('.rels')) {
+            const rule = portablePartRule(name);
+            if (!rule || type !== rule[2]) return `Requires native preservation: ${name}`;
+            continue;
+        }
+        const source = relationshipSourcePart(name);
+        const sheet = WORKSHEET_PATH.test(source);
+        if (type !== RELATIONSHIPS_TYPE || (source !== '/' && source !== WORKBOOK && !sheet)
+            || (source !== '/' && getEntry(zip, source)?.partName !== source)
+            || name !== (source === '/' ? ROOT_RELATIONSHIPS_PART : relationshipsPartFor(source))) {
+            return 'Unexpected or orphaned relationship part';
+        }
+        const ids = new Set<string>();
+        for (const rel of await parseRelationships(zip, name)) {
+            if (sheet && rel.type === OFFICE_REL + '/hyperlink' && rel.targetMode === 'External') {
+                ids.add(rel.id);
+                continue;
+            }
+            if (!isInternalRelationship(rel) || /(^|\/)\.{1,2}(\/|$)|\/\//.test(rel.target)) {
+                return 'External or noncanonical workbook relationship';
+            }
+            const target = resolveRelationshipTarget(source, rel.target);
+            const rule = portablePartRule(target);
+            if (!rule || source !== rule[0] || rel.type !== rule[1]
+                || getEntry(zip, target)?.partName !== target || linked.has(target)) {
+                return 'Missing, duplicate or mismatched workbook relationship';
+            }
+            linked.add(target);
+            if (WORKSHEET_PATH.test(target)) ids.add(rel.id);
+        }
+        if (source !== '/') references.set(source, ids);
+    }
+    if (!linked.has(WORKBOOK) || !references.get(WORKBOOK)?.size) return 'Missing workbook or worksheets';
+    for (const { partName } of zip.entries.values()) {
+        if (partName !== CONTENT_TYPES_PART && !partName.endsWith('.rels') && !linked.has(partName)) {
+            return `Unreferenced package part: ${partName}`;
+        }
+    }
+    return undefined;
 }
 
 const PORTABLE_WORKSHEET_CHILDREN = new Set([
@@ -1027,7 +1071,13 @@ function isDefaultSheetFormatAttribute(name: string, value: string): boolean {
 }
 
 /** Inspect XML tokens without constructing a DOM or expanding entities. */
-function portableXmlPreservationIssue(xml: string, workbook: boolean): string | undefined {
+function portableXmlPreservationIssue(
+    xml: string, root: 'workbook' | 'worksheet' | 'sst', references: Set<string>, hasStrings: boolean,
+): string | undefined {
+    const workbook = root === 'workbook';
+    const sheetIds = new Set<number>();
+    const sheetNames = new Set<string>();
+    let hasRelNamespace = false;
     const blockedElements = new Set([
         'extLst', 'AlternateContent', 'definedName', 'externalReference', 'pivotCache',
         'customWorkbookView', 'customSheetView', 'workbookProtection', 'fileSharing',
@@ -1078,6 +1128,14 @@ function portableXmlPreservationIssue(xml: string, workbook: boolean): string | 
         const name = /^([A-Za-z_][A-Za-z0-9_.:-]*)/.exec(token);
         if (!name) return 'Malformed XML name';
         const localName = splitQualifiedName(name[1]).localName;
+        if (stack.length === 0 && name[1] !== root) return 'Unexpected spreadsheet XML root';
+        if (root === 'sst' && !['sst', 'si', 't'].includes(localName)) return `Requires native preservation: ${localName}`;
+        if (localName === 'sheet' && (!workbook || stack.length !== 2 || stack[1] !== 'sheets')) {
+            return 'Unexpected worksheet declaration';
+        }
+        if (localName === 'hyperlink' && (root !== 'worksheet' || stack.length !== 2 || stack[1] !== 'hyperlinks')) {
+            return 'Unexpected hyperlink declaration';
+        }
         if (blockedElements.has(localName)) return `Requires native preservation: ${localName}`;
         if (stack.length === 1 && splitQualifiedName(stack[0]).localName === 'worksheet'
             && !PORTABLE_WORKSHEET_CHILDREN.has(localName)) {
@@ -1085,6 +1143,9 @@ function portableXmlPreservationIssue(xml: string, workbook: boolean): string | 
         }
         if (localName === 'sheetView' && ++sheetViews > 1) return 'Multiple sheet views require native preservation';
         let frozenPane = false;
+        let relId: string | undefined;
+        let sheetId: number | undefined;
+        let sheetName: string | undefined;
         const selfClosing = /\/\s*$/.test(token);
         const attributes = selfClosing ? token.replace(/\/\s*$/, '') : token;
         const pattern = /\s+([A-Za-z_][A-Za-z0-9_.:-]*)\s*=\s*(["'])([\s\S]*?)\2/y;
@@ -1102,6 +1163,20 @@ function portableXmlPreservationIssue(xml: string, workbook: boolean): string | 
             seen.add(match[1]);
             const attribute = splitQualifiedName(match[1]).localName;
             const value = decodeXmlAttribute(match[3]);
+            if (match[1] === 'xmlns' && value !== SHEET_NS) return 'Unsupported spreadsheet namespace';
+            if (match[1] === 'xmlns:r') {
+                if (stack.length || value !== OFFICE_REL) return 'Unexpected relationship namespace';
+                hasRelNamespace = true;
+            }
+            if (match[1] === 'r:id') relId = value;
+            if (localName === 'sheet' && match[1] === 'sheetId') sheetId = Number(value);
+            if (localName === 'sheet' && match[1] === 'name') sheetName = value.toUpperCase();
+            if (localName === 'c' && attribute === 't' && value === 's' && !hasStrings) {
+                return 'Missing shared string table';
+            }
+            if (localName === 'sheetProtection' && ['password', 'saltValue', 'hashValue', 'spinCount', 'algorithmName'].includes(attribute)) {
+                return 'Password-protected worksheet requires native preservation';
+            }
             if (localName === 'sheetView' && !isDefaultSheetViewAttribute(match[1], value)) {
                 return `Requires native preservation: sheetView.${attribute}`;
             }
@@ -1123,6 +1198,18 @@ function portableXmlPreservationIssue(xml: string, workbook: boolean): string | 
             }
             if (localName === 'c' && ['cm', 'vm'].includes(attribute)) return 'Rich cell metadata requires native preservation';
         }
+        if (!stack.length && !seen.has('xmlns')) return 'Missing spreadsheet namespace';
+        if (localName === 'sheet') {
+            if (!sheetId || !Number.isSafeInteger(sheetId) || sheetId < 1 || sheetIds.has(sheetId)
+                || !sheetName || sheetNames.has(sheetName)) return 'Missing or duplicate sheet identity';
+            sheetIds.add(sheetId);
+            sheetNames.add(sheetName);
+        }
+        if (localName === 'sheet' || localName === 'hyperlink') {
+            if (name[1] !== localName || !hasRelNamespace || !relId || !references.delete(relId)) {
+                return 'Missing or duplicate sheet or hyperlink reference';
+            }
+        } else if (relId !== undefined) return 'Unexpected relationship reference';
         if (localName === 'pane' && !frozenPane) return 'Split panes require native preservation';
         if (stack.length === 0 && ++roots !== 1) return 'Multiple XML roots';
         if (!selfClosing) {
@@ -1130,6 +1217,7 @@ function portableXmlPreservationIssue(xml: string, workbook: boolean): string | 
             stack.push(name[1]);
         }
     }
+    if (references.size) return 'Unused sheet or hyperlink relationship';
     return stack.length || roots !== 1 ? 'Incomplete XML document' : undefined;
 }
 
@@ -1143,34 +1231,26 @@ export async function getPortableXlsxPreservationIssue(bytes: Uint8Array): Promi
     if (await inspectZipPackageSignature(zip)) return 'Signed Office package';
     const types = await parseContentTypes(zip);
     let expandedBytes = 0;
-    let worksheetCount = 0;
-    if (!getEntry(zip, '/xl/workbook.xml')) return 'Unsupported workbook part location';
+    // XML sheet and hyperlink references must consume exactly the IDs in their
+    // own relationship part. A ZIP entry or an OPC link alone is insufficient.
+    const references = new Map<string, Set<string>>();
+    const graphIssue = await portableGraphIssue(zip, types, references);
+    if (graphIssue) return graphIssue;
+    const hasStrings = !!getEntry(zip, '/xl/sharedStrings.xml');
     for (const entry of zip.entries.values()) {
-        const name = lowerAscii(entry.partName);
-        if (!isPortablePartName(entry.partName)) return `Requires native preservation: ${entry.partName}`;
-        const contentType = effectiveContentType(types, entry.partName);
-        if (name !== '/[content_types].xml' && (!contentType || !PORTABLE_CONTENT_TYPES.has(contentType))) {
-            return `Unsupported content type: ${entry.partName}`;
-        }
+        const name = entry.partName;
         expandedBytes += entry.uncompressedSize;
         if (expandedBytes > 64 * 1024 * 1024) return 'Portable inspection exceeds 64 MiB';
-        if (name.endsWith('.rels')) {
-            for (const relationship of await parseRelationships(zip, entry.partName)) {
-                if (!PORTABLE_RELATIONSHIPS.has(relationship.type)) return 'Relationship requires native preservation';
-                if (!isInternalRelationship(relationship) && !relationship.type.endsWith('/hyperlink')) {
-                    return 'External workbook data requires native preservation';
-                }
-            }
-        }
-        const isWorksheet = /^\/xl\/worksheets\/sheet\d+\.xml$/.test(name);
-        if (name === '/xl/workbook.xml' || name === '/xl/sharedstrings.xml' || isWorksheet) {
-            if (isWorksheet) worksheetCount += 1;
-            const xml = decodeOpcXml(await readEntry(zip, entry, 16 * 1024 * 1024));
-            const issue = portableXmlPreservationIssue(xml, name === '/xl/workbook.xml');
-            if (issue) return issue;
-        }
+        if (name.endsWith('.rels') || name === CONTENT_TYPES_PART) continue;
+        const root = name === WORKBOOK ? 'workbook' : name === '/xl/sharedStrings.xml' ? 'sst'
+            : WORKSHEET_PATH.test(name) ? 'worksheet' : undefined;
+        const xml = decodeOpcXml(await readEntry(zip, entry, 16 * 1024 * 1024));
+        const issue = root
+            ? portableXmlPreservationIssue(xml, root, references.get(name) ?? new Set<string>(), hasStrings)
+            : portableMetadataPreservationIssue(lowerAscii(name), xml);
+        if (issue) return issue;
     }
-    return worksheetCount > 0 ? undefined : 'No supported worksheet';
+    return undefined;
 }
 
 export async function hasOoxmlPackageSignature(filePath: string): Promise<boolean> {

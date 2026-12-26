@@ -169,9 +169,10 @@ function declareOversizedCompressedMetadata(bytes) {
   assert.fail('Could not find [Content_Types].xml central-directory record.');
 }
 
-async function bundleModule(entryPoint, vscodeStub = undefined) {
+async function bundleModule(entryPoint, vscodeStub = undefined, define = {}) {
   const result = await build({
     entryPoints: [entryPoint],
+    define,
     bundle: true,
     format: 'cjs',
     platform: 'node',
@@ -261,6 +262,54 @@ async function snapshot(directory) {
   return (await readdir(directory)).sort();
 }
 
+async function checkBootstrapOrigin(directory) {
+  // Linux uses a sibling named like an ADS to exercise the Windows reader.
+  // On Windows this is a real NTFS stream and we also run the PowerShell gate.
+  const { assertSafeZoneIdentifierForNativeAutomation: checkZone } = await bundleModule(
+    path.join(root, 'src/provider/nativeExcelBridge.ts'), 'module.exports = {};',
+    { 'process.platform': '"win32"' },
+  );
+  const source = path.join(directory, 'origin.xlsx');
+  const stream = source + ':Zone.Identifier';
+  const original = await readFile(path.join(root, 'test/fixtures/Excel-AI-VBA-Studio-Demo-base.xlsx'));
+  await writeFile(source, original, { flag: 'wx' });
+  const initial = await snapshot(directory);
+  const refuseBeforeExcel = async expected => {
+    if (process.platform !== 'win32') return;
+    const result = await expectRefusal(powershell, [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', path.join(root, 'scripts/prepare-macro-workbook.ps1'),
+      '-WorkbookPathBase64', base64(source), '-ComponentFileBase64', base64('Example.bas'),
+      '-SourceBase64', base64('Option Explicit'),
+      // Even if the origin check regresses, stop before COM on the hash gate.
+      '-ExpectedSourceSha256', '0'.repeat(64),
+    ], expected);
+    assert.doesNotMatch(result, /OWNED_EXCEL_PID/);
+    assert.deepEqual(await snapshot(directory), initial, 'no target or staging file on refusal');
+  };
+  await checkZone(source, 'require-absent');
+  await refuseBeforeExcel(/change depuis la confirmation/i);
+  for (const [content, reason] of [
+    ['[ZoneTransfer]\r\nZoneId=3\r\n', /ZoneId=3/],
+    ['[ZoneTransfer]\nZoneId=4\n', /ZoneId=4/],
+    ['[ZoneTransfer]\nZoneId=2\n', /Zone\.Identifier/],
+    ['[ZoneTransfer]\nZoneId=2\nZoneId=3\n', /ambiguous/],
+    [Buffer.alloc(0), /malformed/],
+    [Buffer.of(0xff), /not valid UTF-8/],
+    [Buffer.alloc(65537, 65), /exceeds/],
+  ]) {
+    const bytes = Buffer.from(content);
+    await writeFile(stream, bytes);
+    if (typeof content === 'string' && content.endsWith('ZoneId=2\n')) {
+      await checkZone(source); // regular edits preserve trusted origin streams
+    }
+    await assert.rejects(checkZone(source, 'require-absent'), reason);
+    await refuseBeforeExcel(/Zone\.Identifier/);
+    assert.deepEqual(await readFile(source), original);
+    assert.deepEqual(await readFile(stream), bytes, 'conversion must never unblock the file');
+  }
+}
+
 const helperEntry = path.join(
   root,
   'src',
@@ -294,6 +343,7 @@ const tempRoot = await mkdtemp(
   path.join(os.tmpdir(), 'excel-ai-package-signature-lock-'),
 );
 try {
+  await checkBootstrapOrigin(await mkdtemp(path.join(tempRoot, 'origin-probe-')));
   const signedXlsx = path.join(tempRoot, 'signed-source.xlsx');
   const signedXlsm = path.join(tempRoot, 'signed-macro.xlsm');
   const signedXlsb = path.join(tempRoot, 'signed-binary.xlsb');

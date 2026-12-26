@@ -92,6 +92,35 @@ namespace ExcelAutomationSafetyTest {
 }
 '@
 
+# Exercise the conversion boundary on Linux as well, replacing only NTFS enumeration.
+& {
+    $tokens = $null; $parseErrors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $RepositoryRoot 'scripts/prepare-macro-workbook.ps1'), [ref]$tokens, [ref]$parseErrors
+    )
+    $definition = $ast.Find({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-UnmarkedBootstrapWorkbook'
+    }, $true)
+    Assert-Test ($null -ne $definition) 'Missing bootstrap origin guard.'
+    Invoke-Expression $definition.Extent.Text
+    function Get-Item {
+        [CmdletBinding()]
+        param([string]$LiteralPath, [string]$Stream, [switch]$Force)
+        Assert-Test ($LiteralPath -eq 'source.xlsx' -and $Stream -eq '*' -and $Force) 'Inspect the exact source streams.'
+        if ($failRead) { throw 'Synthetic stream enumeration failure.' }
+        foreach ($name in $streams) { [pscustomobject]@{ Stream = $name } }
+    }
+    $failRead = $false
+    $streams = @(':$DATA', 'OtherMetadata')
+    Assert-UnmarkedBootstrapWorkbook 'source.xlsx'
+    $streams += 'ZoNe.IdEnTiFiEr:$DATA'
+    Assert-Refused { Assert-UnmarkedBootstrapWorkbook 'source.xlsx' } 'An origin tag added during conversion must stop publication.'
+    $streams = @()
+    Assert-Refused { Assert-UnmarkedBootstrapWorkbook 'source.xlsx' } 'Missing stream inventory must fail closed.'
+    $failRead = $true
+    Assert-Refused { Assert-UnmarkedBootstrapWorkbook 'source.xlsx' } 'Inaccessible streams must fail closed.'
+}
+
 # Load only these real function definitions, never the designer main program.
 $tokens = $null; $parseErrors = $null
 $designerAst = [Management.Automation.Language.Parser]::ParseFile(

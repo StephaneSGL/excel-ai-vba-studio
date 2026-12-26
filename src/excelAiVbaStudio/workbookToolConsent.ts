@@ -8,6 +8,7 @@ import {
 	canonicalizeWorkbookUri, pathIsInside
 } from './security';
 import type { ExcelAiVbaWorkbookService } from './workbookService';
+import { BUILTIN_MSFORMS_PROG_IDS, type VbaDesignToolInput } from './types';
 
 type WorkbookToolKind = 'read' | 'module' | 'vbaDesign' | 'workbookDesign';
 export interface ToolMutationAuthorization {
@@ -19,6 +20,27 @@ export interface ToolMutationAuthorization {
 
 function digest(value: unknown): string {
 	return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+function describeControlCreation({ operations }: VbaDesignToolInput): string[] {
+	const descriptions: string[] = [];
+	for (const op of operations) {
+		if (op.kind !== 'createUserForm' && op.kind !== 'addUserFormControl' && op.kind !== 'createWorksheetActiveXControl') continue;
+		const controls = op.kind === 'createUserForm' ? op.controls ?? [] : [op.control];
+		const target = op.kind === 'createWorksheetActiveXControl' ? op.sheetName
+			: op.kind === 'createUserForm' ? op.name : op.formName;
+		for (const control of controls) {
+			if (control.type === 'customActiveX' || control.progId !== undefined || !Object.hasOwn(BUILTIN_MSFORMS_PROG_IDS, control.type)) {
+				throw new Error("Les outils IA acceptent uniquement les contrôles MSForms intégrés sans ProgID fourni.");
+			}
+			const action = op.kind === 'createWorksheetActiveXControl' ? 'OLEObjects.Add' : 'Controls.Add';
+			descriptions.push(`${JSON.stringify(target)}.${control.name} - ${control.type} (${BUILTIN_MSFORMS_PROG_IDS[control.type]}) via ${action}`);
+		}
+	}
+	return descriptions.length ? [
+		"Excel créera immédiatement ces contrôles ActiveX. Leur code natif peut s'exécuter dès la création.",
+		descriptions.join('\n')
+	] : [];
 }
 
 async function hashWorkbook(filePath: string): Promise<string> {
@@ -107,7 +129,9 @@ export class WorkbookToolConsent {
 			`Classeur : ${JSON.stringify(sourcePath)}`, scope,
 			`Valeurs, formules et métadonnées ${operation.includeVba ? 'avec VBA (code et références)' : 'sans VBA'} au format ${operation.format}.`,
 			"Le modèle IA qui appelle cet outil recevra ces données. Son fournisseur peut les traiter à distance. Vérifiez le modèle sélectionné dans la conversation."
-		].join('\n\n') : [summary, `Source : ${JSON.stringify(sourcePath)}`, `Destination : ${JSON.stringify(targetPath)}`,
+		].join('\n\n') : [
+			...(this.kind === 'vbaDesign' ? describeControlCreation(payload as VbaDesignToolInput) : []),
+			summary, `Source : ${JSON.stringify(sourcePath)}`, `Destination : ${JSON.stringify(targetPath)}`,
 			targetPath !== sourcePath ? 'Création d’une nouvelle copie XLSM ; le fichier XLSX original est conservé.' : 'Modification du classeur avec sauvegarde transactionnelle.',
 			scope,
 			'Le code VBA peut s’exécuter plus tard dans Excel. Aucune macro n’est exécutée par cet outil.',

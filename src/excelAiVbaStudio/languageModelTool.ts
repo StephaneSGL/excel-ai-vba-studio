@@ -1,6 +1,7 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
+	BUILTIN_MSFORMS_PROG_IDS,
 	EXCEL_AI_LANGUAGE_MODEL_TOOL,
 	EXCEL_AI_VBA_DESIGN_TOOL,
 	EXCEL_AI_VBA_WRITE_TOOL,
@@ -28,22 +29,6 @@ const VBA_SOURCE_EXTENSIONS = new Set(['.bas', '.cls', '.frm']);
 const VBA_IDENTIFIER_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,30}$/;
 const VBA_MACRO_PATTERN =
 	/^[A-Za-z_][A-Za-z0-9_]{0,30}(?:\.[A-Za-z_][A-Za-z0-9_]{0,30})?$/;
-const ACTIVEX_PROGID_PATTERN = /^[A-Za-z][A-Za-z0-9_.-]{1,127}$/;
-const VBA_USERFORM_CONTROL_TYPES = new Set<VbaUserFormControlType>([
-	'label',
-	'textBox',
-	'commandButton',
-	'comboBox',
-	'listBox',
-	'checkBox',
-	'optionButton',
-	'toggleButton',
-	'frame',
-	'image',
-	'spinButton',
-	'scrollBar',
-	'customActiveX'
-]);
 
 interface LanguageModelApi {
 	registerTool?: (name: string, tool: unknown) => vscode.Disposable;
@@ -144,7 +129,7 @@ function rejectUnknownDesignProperties(
 ): void {
 	const allowedSet = new Set(allowed);
 	const unexpected = Object.keys(value).find(key => !allowedSet.has(key));
-	if (unexpected) {
+	if (unexpected !== undefined) {
 		throw new Error(`${label}.${unexpected} n’est pas une propriété autorisée.`);
 	}
 }
@@ -232,32 +217,15 @@ function parseDesignControl(
 			'enabled',
 			'visible',
 			'tabIndex',
-			'controlTipText',
-			'progId'
+			'controlTipText'
 		],
 		label
 	);
 	const type = designString(source.type, `${label}.type`, {
 		required: true
 	}) as string;
-	if (
-		!VBA_USERFORM_CONTROL_TYPES.has(type as VbaUserFormControlType)
-	) {
-		throw new Error(`${label}.type n’est pas un type de contrôle pris en charge.`);
-	}
-	const progId = designString(source.progId, `${label}.progId`, {
-		maxLength: 128
-	});
-	if (type === 'customActiveX') {
-		if (!progId || !ACTIVEX_PROGID_PATTERN.test(progId)) {
-			throw new Error(
-				`${label}.progId est obligatoire pour customActiveX et doit être un ProgID valide.`
-			);
-		}
-	} else if (progId !== undefined) {
-		throw new Error(
-			`${label}.progId est accepté uniquement avec type=customActiveX.`
-		);
+	if (!Object.hasOwn(BUILTIN_MSFORMS_PROG_IDS, type)) {
+		throw new Error(`${label}.type doit désigner un contrôle MSForms intégré.`);
 	}
 	const name = designIdentifier(source.name, `${label}.name`);
 	const left = designNumber(
@@ -325,8 +293,7 @@ function parseDesignControl(
 			? { visible: source.visible as boolean }
 			: {}),
 		...(tabIndex !== undefined ? { tabIndex } : {}),
-		...(controlTipText !== undefined ? { controlTipText } : {}),
-		...(progId !== undefined ? { progId } : {})
+		...(controlTipText !== undefined ? { controlTipText } : {})
 	};
 }
 

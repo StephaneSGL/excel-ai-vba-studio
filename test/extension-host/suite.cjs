@@ -278,6 +278,19 @@ exports.run = async function run() {
       }
       const archive = await JSZip.loadAsync(original);
       const types = await archive.file('[Content_Types].xml').async('string');
+      const detached = await JSZip.loadAsync(original);
+      detached.file('xl/worksheets/sheet2.xml', await archive.file('xl/worksheets/sheet1.xml').async('string'));
+      detached.file('[Content_Types].xml', types.replace('</Types>',
+        '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'));
+      const orphanPath = join(workspace, 'unreferenced-sheet.xlsx');
+      const savedBytes = await detached.generateAsync({ type: 'nodebuffer' });
+      await writeFile(orphanPath, savedBytes);
+      frame = await openWorkbook(browser, orphanPath);
+      assert.equal(await frame.getByRole('textbox', { name: 'Cell content', exact: true }).isEditable(), false);
+      assert.match(await frame.locator('.excel-readonly-banner').innerText(), /Unreferenced package part/);
+      await closeEditors();
+      assert.deepEqual(await readFile(orphanPath), savedBytes, 'unmodeled worksheet bytes must be preserved');
+      console.log('Installed VSIX refused portable editing of an unreferenced worksheet.');
       archive.file('[Content_Types].xml', types.replace(
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml',
         'application/vnd.ms-excel.sheet.macroEnabled.main+xml',

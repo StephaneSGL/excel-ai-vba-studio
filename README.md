@@ -32,7 +32,9 @@ Windows additionally provides the native Excel/VBA tools when Microsoft Excel De
 | VBA extraction/write-back, UserForms, ActiveX, VBE, AI context export | Unavailable | Excel Desktop and applicable policy required |
 | Enterprise Office Security Center | Unavailable | Windows Office policy inspection |
 
-Portable mode checks preservation requirements before enabling edits and again in the extension host before writing. It refuses unsafe whole-workbook rewrites and Save As operations instead of silently dropping VBA, signatures or unsupported objects. Sheets with hidden gridlines, custom zoom or unsupported default dimensions require native preservation. Ordinary frozen panes remain editable. Native commands and AI tools are hidden on Linux.
+Portable mode checks preservation requirements before enabling edits and again in the extension host before writing. It refuses unsafe whole-workbook rewrites and Save As operations to preserve VBA, signatures and unsupported objects. Ordinary frozen panes remain editable. Native commands and AI tools are hidden on Linux.
+
+The portable editor rebuilds an XLSX from the grid. It checks every worksheet against the workbook's relationships and accepts only metadata it knows how to regenerate. A workbook created by another application can therefore open read-only on Linux, even if its cells look simple. Examples include custom themes, document properties, hidden gridlines and unsupported styles. Use the original application for those files.
 
 Local Linux saves stage the replacement, preserve the source ownership, permissions, POSIX ACLs and extended attributes, and keep the previous workbook bytes in an adjacent `.excel-ai-vba-backups` directory. This requires GNU coreutils `cp` at `/usr/bin/cp`. If attribute preservation fails or the source contents or metadata change during saving, the original file stays in place. The staged writer refuses symbolic links and hard-linked source files. Recovery copies protect workbook contents only. Windows keeps its existing in-place writer to retain NTFS origin streams.
 
@@ -70,7 +72,7 @@ New local workbooks and Save As copies require an unused filename and a folder t
 - Explicit handoff to the real workbook in Microsoft Excel or its native VBE.
 - Bounded local Markdown and JSON exports for values, formulas, formats, tables, charts, names, links, validations, comments, connections, and permitted VBA metadata.
 - Referencable AI tools `#excelVbaWorkbook`, `#excelVbaWriteModule`, `#excelVbaDesignWorkbook`, and `#excelWorkbookDesign`, invoked only on request.
-- First-time `.bas` or `.cls` write-back for an `.xlsx` creates a new sibling `.xlsm`, preserves the original byte-for-byte, and returns the exact target path for subsequent writes.
+- First-time `.bas` or `.cls` write-back for an eligible `.xlsx` creates a new sibling `.xlsm`, preserves the original byte-for-byte, and returns the exact target path for subsequent writes. Conversion is refused when Windows origin metadata is present or its absence cannot be verified.
 - `#excelVbaDesignWorkbook` creates complete UserForms with real designer/`.frx` streams, adds supported visual controls, and creates worksheet Form Control buttons assigned to macros in an existing `.xlsm`.
 - The VBA Controls view inventories worksheet Form Control buttons and ActiveX controls, resolves their public macro targets, and displays a static button-to-macro-to-UserForm flow without running VBA.
 - Existing Form Control buttons can be reassigned, and supported worksheet ActiveX buttons can be created or bound to verified macros through the transactional VBA Designer.
@@ -209,7 +211,7 @@ Shortcut:
 | `excelAiVbaStudio.maxRows` | `200` | Maximum exported rows per worksheet. |
 | `excelAiVbaStudio.maxColumns` | `50` | Maximum exported columns per worksheet. |
 | `excelAiVbaStudio.includeVba` | `false` | Includes VBA only when Excel explicitly permits programmatic access. |
-| `excelAiVbaStudio.allowedCustomActiveXProgIds` | `[]` | Exact allowlist for third-party ActiveX ProgIDs; built-in MSForms controls do not need an entry. |
+| `excelAiVbaStudio.allowedCustomActiveXProgIds` | `[]` | Exact allowlist for third-party ActiveX ProgIDs in manual Studio actions. AI tools may create only supported built-in controls. |
 
 ## Architecture
 

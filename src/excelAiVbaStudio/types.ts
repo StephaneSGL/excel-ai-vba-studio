@@ -96,6 +96,22 @@ export type VbaUserFormControlType =
 	| 'scrollBar'
 	| 'customActiveX';
 
+// Keep in sync with $controlTypeMap in scripts/apply-vba-designer.ps1.
+export const BUILTIN_MSFORMS_PROG_IDS = Object.freeze({
+	label: 'Forms.Label.1',
+	textBox: 'Forms.TextBox.1',
+	commandButton: 'Forms.CommandButton.1',
+	comboBox: 'Forms.ComboBox.1',
+	listBox: 'Forms.ListBox.1',
+	checkBox: 'Forms.CheckBox.1',
+	optionButton: 'Forms.OptionButton.1',
+	toggleButton: 'Forms.ToggleButton.1',
+	frame: 'Forms.Frame.1',
+	image: 'Forms.Image.1',
+	spinButton: 'Forms.SpinButton.1',
+	scrollBar: 'Forms.ScrollBar.1'
+} satisfies Record<Exclude<VbaUserFormControlType, 'customActiveX'>, string>);
+
 export interface VbaUserFormControl {
 	type: VbaUserFormControlType;
 	name: string;

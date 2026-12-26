@@ -53,9 +53,13 @@ async function exercise(route, { stale = false, wrongTarget = false, wrongExport
     sameFile: (a, b) => a === b,
     canonicalizeWorkbookUri: async resource => resource,
     assertNotManagedBackupPath() {}, assertOoxmlPackageUnsignedForMutation: async () => {},
+    assertSafeZoneIdentifierForNativeAutomation: async (file, policy) => {
+      assert.equal(file, workbookUri.fsPath);
+      assert.equal(policy, 'require-absent');
+    },
     assertNoReparsePointChain: async () => {}, pathIsInside: () => true,
     assertOwnedDirectory: async directory => directory,
-    allowedCustomActiveXProgIds: () => [],
+    allowedCustomActiveXProgIds: () => ['Workspace.Synthetic.1'],
     hashFileSha256: async file => { if (nativeFinished) return file.includes('backups') ? approvedHash : laterHash; throw new Error('An approved operation must not replace its expected hash'); },
     isStringArray: value => Array.isArray(value) && value.every(item => typeof item === 'string'),
     MAX_VBA_DESIGN_REQUEST_BYTES: 1024 * 1024, VBA_DESIGN_TIMEOUT_MS: 120_000, VBA_BOOTSTRAP_TIMEOUT_MS: 90_000,
@@ -149,11 +153,23 @@ async function exercise(route, { stale = false, wrongTarget = false, wrongExport
     const request = JSON.parse(writes.find(([file]) => file.endsWith('.json'))[1]);
     assert.equal(request.expectedWorkbookSha256, approvedHash);
     assert.equal(request.workbookPath, workbookUri.fsPath);
+    assert.deepEqual(request.allowedCustomActiveXProgIds, [], 'workspace settings cannot grant classes to the AI');
+    context.hashFileSha256 = async () => approvedHash;
+    const manual = [{ kind: 'createWorksheetActiveXControl', sheetName: 'Sheet1', control: {
+      name: 'Manual', type: 'customActiveX', progId: 'Workspace.Synthetic.1', left: 0, top: 0, width: 40, height: 12,
+    } }];
+    await assert.rejects(instance.designVbaFromTool(workbookUri, manual, token), error => error === stopAtNative);
+    const studioRequest = JSON.parse(writes.at(-1)[1]);
+    assert.deepEqual(studioRequest.allowedCustomActiveXProgIds, ['Workspace.Synthetic.1']);
+    assert.deepEqual(studioRequest.operations, manual);
   }
   if (route === 'bootstrap') {
     const args = calls[0][2];
     assert.equal(args[args.indexOf('-ExpectedSourceSha256') + 1], approvedHash);
     assert.equal(Buffer.from(args[args.indexOf('-WorkbookPathBase64') + 1], 'base64').toString(), workbookUri.fsPath);
+    context.assertSafeZoneIdentifierForNativeAutomation = async () => { throw new Error('Zone.Identifier'); };
+    await assert.rejects(run(), /Zone\.Identifier/);
+    assert.equal(calls.length, 1, 'a newly marked source must never reach PowerShell');
   }
 }
 
@@ -222,4 +238,4 @@ for (const queueCase of ['normal', 'changed', 'canceled', 'stale-cache']) {
   }
 }
 
-console.log('Tool mutation service boundary checks passed (29 scenarios; native/PowerShell boundaries simulated).');
+console.log('Tool mutation service boundary checks passed (31 scenarios; native/PowerShell boundaries simulated).');

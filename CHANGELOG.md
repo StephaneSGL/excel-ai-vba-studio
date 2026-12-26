@@ -12,6 +12,7 @@ The project uses semantic versions. Marketplace Preview status is represented by
 - Added per-request approval for workbook data shared with AI tools and for changes to VBA, forms, charts and tables. Pending workbook edits must be saved first.
 - Bound editor saves to the document and its loaded version. Restricted webview access to extension assets and added confirmation before opening Excel or the VBA editor from a webview.
 - Bounded workbook imports and clipboard processing. Preserved literal cell text, pasted link labels and empty CSV and TSV columns.
+- Protected workbook metadata and Windows origin information during saves and conversion. Limited AI control creation to supported built-in MSForms classes.
 - Added regression checks for workbook identity, cancellation, Office signatures and the installed extension.
 
 ## [0.6.0] - 2026-08-02
