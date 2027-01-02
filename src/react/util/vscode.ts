@@ -68,7 +68,3 @@ export const handler = getVscodeEvent();
 export function isCompose(e) {
     return e.metaKey || e.ctrlKey;
 }
-
-window.addEventListener('keydown', e => {
-    if (isCompose(e) && e.code == 'KeyV') e.preventDefault()
-})
