@@ -147,16 +147,20 @@ function getUriFromTabInput(input: unknown): vscode.Uri | undefined {
 	return undefined;
 }
 
-function getActiveResourceUri(): vscode.Uri | undefined {
+function getActiveResourceUri(requireFocusedDiffSide = false): vscode.Uri | undefined {
 	const vscodeWindow = vscode.window as typeof vscode.window & {
 		tabGroups?: {
 			activeTabGroup?: { activeTab?: { input?: unknown } };
 		};
 	};
-	const tabUri = getUriFromTabInput(
-		vscodeWindow.tabGroups?.activeTabGroup?.activeTab?.input
-	);
-	return tabUri || vscode.window.activeTextEditor?.document.uri;
+	const input = vscodeWindow.tabGroups?.activeTabGroup?.activeTab?.input;
+	const focused = vscodeWindow.activeTextEditor?.document.uri;
+	if (requireFocusedDiffSide && input && typeof input === 'object' && 'original' in input && 'modified' in input) {
+		const sides = [input.original, input.modified];
+		return focused && sides.some(side => isUri(side) && side.scheme === focused.scheme &&
+			side.authority === focused.authority && side.fsPath === focused.fsPath) ? focused : undefined;
+	}
+	return getUriFromTabInput(input) ?? focused;
 }
 
 function isExcelUri(uri: vscode.Uri | undefined): boolean {
@@ -1794,7 +1798,7 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 
 	async copyGeneratedContext(silent = false): Promise<boolean> {
 		const context = this.lastContext;
-		const active = getActiveResourceUri();
+		const active = getActiveResourceUri(true);
 		const unavailable = async () => {
 			if (!silent) {
 				await vscode.window.showWarningMessage(
@@ -1806,13 +1810,13 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 		if (!context || active?.scheme !== 'file' || active.authority) return unavailable();
 		const fromExport = [context.markdownUri, context.jsonUri]
 			.some(uri => uri.fsPath === active.fsPath);
-		if (!fromExport && !sameFile(active.fsPath, context.workbookUri.fsPath)) {
+		if (!fromExport && !isExcelUri(active)) {
 			return unavailable();
 		}
 		const workbook = await canonicalizeWorkbookUri(fromExport ? context.workbookUri : active);
 		if (workbook.fsPath !== context.workbookUri.fsPath) return unavailable();
 		const markdown = await this.readExportedContext(context, 'markdown');
-		const current = getActiveResourceUri();
+		const current = getActiveResourceUri(true);
 		if (this.lastContext !== context || current?.scheme !== 'file' || current.authority ||
 			current.fsPath !== active.fsPath) {
 			return unavailable();
