@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -117,6 +117,35 @@ test('copying a generated context is limited to the active workbook or its own e
   };
   assert.equal(await instance.copyGeneratedContext(true), false);
   assert.equal(clipboard.length, 3);
+});
+
+test('copying from a diff follows the focused side', async t => {
+  const { target, service, clipboard, window } = await harness(t);
+  const instance = service();
+  const context = await instance.exportWorkbook(target, { includeVba: false });
+  const unrelated = uri(path.join(path.dirname(target.fsPath), 'Planning.md'));
+  await writeFile(unrelated.fsPath, 'planning');
+
+  for (const [original, modified] of [[unrelated, context.markdownUri], [context.markdownUri, unrelated]]) {
+    window.tabGroups = { activeTabGroup: { activeTab: { input: { original, modified } } } };
+    window.activeTextEditor = { document: { uri: unrelated } };
+    assert.equal(await instance.copyGeneratedContext(true), false);
+    window.activeTextEditor = { document: { uri: context.markdownUri } };
+    assert.equal(await instance.copyGeneratedContext(true), true);
+  }
+  assert.deepEqual(clipboard, ['approved', 'approved']);
+});
+
+test('copying recognizes a local alias of the same workbook', async t => {
+  const { target, service, clipboard, window } = await harness(t);
+  const instance = service();
+  await instance.exportWorkbook(target, { includeVba: false });
+  const directory = path.dirname(target.fsPath);
+  const alias = path.join(directory, 'linked');
+  await symlink(directory, alias, 'junction');
+  window.activeTextEditor = { document: { uri: uri(path.join(alias, path.basename(target.fsPath))) } };
+  assert.equal(await instance.copyGeneratedContext(true), true);
+  assert.deepEqual(clipboard, ['approved']);
 });
 
 test('developer restore needs an exact host binding and fresh native consent', async t => {
