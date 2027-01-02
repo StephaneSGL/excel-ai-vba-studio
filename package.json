@@ -1874,7 +1874,7 @@
     "@vitejs/plugin-react": "^6.0.5",
     "@vscode/codicons": "^0.0.45",
     "@vscode/test-electron": "3.1.0",
-    "@vscode/vsce": "^3.9.1",
+    "@vscode/vsce": "^4.1.1",
     "antd": "^5.15.4",
     "buffer": "^6.0.3",
     "esbuild": "^0.28.1",
@@ -1886,7 +1886,12 @@
     "react-dom": "^19.2.7",
     "typescript": "^5.9.3",
     "udsv": "^0.7.3",
-    "vite": "^8.2.0",
+    "vite": "^8.3.7",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "11.0.33"
+    }
   }
 }
