@@ -1,6 +1,6 @@
 # Marketplace publishing runbook
 
-This repository is prepared for trusted publishing to the Visual Studio Marketplace. It does not publish merely because the workflow file exists.
+The tag workflow builds and verifies the Windows and Linux VSIX packages. Marketplace publication requires a separately approved publishing job and publisher policy.
 
 ## One-time setup
 
@@ -9,10 +9,11 @@ This repository is prepared for trusted publishing to the Visual Studio Marketpl
 3. Create the public source repository.
 4. Add its `repository`, `homepage`, and `bugs` URLs to `package.json`.
 5. Configure a private security contact and public support destination.
-6. In the Marketplace publisher management portal, create a trusted-publishing policy for the exact GitHub owner, repository, and workflow `.github/workflows/publish.yml`.
-7. Protect release tags and require review for workflow changes.
+6. Protect release tags and require review for workflow changes. Use a protected GitHub environment with deployment reviewers for Marketplace publishing.
+7. In the Marketplace publisher management portal, create a Trusted Publishing policy for `StephaneSGL/excel-ai-vba-studio`, the exact workflow filename containing the publishing job, and its GitHub environment.
+8. Pin a compatible version of `@vscode/vsce` (4.0.0 or later) and Node.js 22 or later. Grant `id-token: write` only to the publishing job. The job publishes the already verified packages using `vsce publish --oidc`.
 
-The workflow uses GitHub Actions OIDC. Do not create a `VSCE_PAT` secret.
+See the [VS Code Trusted Publishing documentation](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#publish-with-github-actions-and-trusted-publishing). GitHub Actions exchanges its OIDC token directly with Marketplace. Store no PAT in the repository.
 
 ## Release
 
@@ -36,7 +37,7 @@ The workflow uses GitHub Actions OIDC. Do not create a `VSCE_PAT` secret.
 
 If the tag and manifest version differ, packaging stops before the VSIX is created.
 
-Automatic Visual Studio Marketplace publication is intentionally disabled until a Microsoft Entra workload identity and trusted-publishing policy are configured for the publisher. A successful tagged workflow proves the package was built and validated; it does not prove Marketplace publication.
+Automatic Marketplace publication remains disabled pending the publisher policy and publishing job. After an approved publication, verify the publisher, version and both platform-specific packages listed by Marketplace against the release artifacts.
 
 Before release, run the installed-VSIX extension-host tests on Linux and Windows. They use temporary profiles and synthetic workbooks. A passing portable smoke test does not qualify COM/VBA operations: those require a separate controlled Windows machine with Excel Desktop installed and the native integration tests enabled. A skipped Excel integration test is not a successful Excel integration test.
 
