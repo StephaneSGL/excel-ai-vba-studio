@@ -27,9 +27,11 @@ async function harness(t) {
   const target = uri(path.join(root, 'Résumé.xlsm'));
   await writeFile(target.fsPath, 'approved');
   const state = new Map(), prompts = [], panels = [], calls = [], hooks = {};
+  const clipboard = [];
   const workspace = { isTrusted: true, workspaceFolders: [], getConfiguration: () => ({ get: (_, value) => value }) };
   const vscode = {
     workspace, Uri: { file: uri }, ProgressLocation: { Notification: 1 },
+    env: { clipboard: { async writeText(text) { clipboard.push(text); } } },
     EventEmitter: class { fire() {} }, CancellationError: class extends Error {},
     CancellationTokenSource: class { token = {}; dispose() {} },
     window: {
@@ -84,8 +86,38 @@ async function harness(t) {
     workbookUri: target, workbookSha256: sha('approved'), includeVba, format,
     async assertUnchanged() { assert.equal(await readFile(target.fsPath, 'utf8'), 'approved'); },
   });
-  return { target, state, prompts, panels, calls, hooks, service, read, workspace };
+  return { target, state, prompts, panels, calls, hooks, service, read, workspace, clipboard, window: vscode.window };
 }
+
+test('copying a generated context is limited to the active workbook or its own export', async t => {
+  const { target, service, clipboard, window } = await harness(t);
+  const instance = service();
+  const other = uri(path.join(path.dirname(target.fsPath), 'Planning.xlsm'));
+  await writeFile(other.fsPath, 'planning');
+  const setActive = resource => { window.activeTextEditor = { document: { uri: resource } }; };
+  const context = await instance.exportWorkbook(target, { includeVba: false });
+  assert.ok(context);
+
+  setActive(other);
+  assert.equal(await instance.copyGeneratedContext(true), false);
+  assert.deepEqual(clipboard, []);
+
+  for (const resource of [target, context.markdownUri, context.jsonUri]) {
+    setActive(resource);
+    assert.equal(await instance.copyGeneratedContext(true), true);
+  }
+  assert.deepEqual(clipboard, ['approved', 'approved', 'approved']);
+
+  setActive(target);
+  const readContext = instance.readExportedContext.bind(instance);
+  instance.readExportedContext = async (...args) => {
+    const text = await readContext(...args);
+    setActive(other);
+    return text;
+  };
+  assert.equal(await instance.copyGeneratedContext(true), false);
+  assert.equal(clipboard.length, 3);
+});
 
 test('developer restore needs an exact host binding and fresh native consent', async t => {
   const { target, state, prompts, panels, hooks, service, workspace } = await harness(t);
