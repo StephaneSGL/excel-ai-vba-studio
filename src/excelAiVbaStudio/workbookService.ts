@@ -1794,30 +1794,29 @@ export class ExcelAiVbaWorkbookService implements vscode.Disposable {
 
 	async copyGeneratedContext(silent = false): Promise<boolean> {
 		const context = this.lastContext;
-		if (!context) {
+		const active = getActiveResourceUri();
+		const unavailable = async () => {
 			if (!silent) {
 				await vscode.window.showWarningMessage(
-					'Aucun contexte Excel généré par cette session n’est disponible.'
+					'Aucun contexte exporté pour ce document. Ouvrez le classeur concerné ou générez son contexte.'
 				);
 			}
 			return false;
+		};
+		if (!context || active?.scheme !== 'file' || active.authority) return unavailable();
+		const fromExport = [context.markdownUri, context.jsonUri]
+			.some(uri => uri.fsPath === active.fsPath);
+		if (!fromExport && !sameFile(active.fsPath, context.workbookUri.fsPath)) {
+			return unavailable();
 		}
-
-		await canonicalizeWorkbookUri(context.workbookUri);
-		const { exportsRoot } = await this.ensureStorage();
-		await assertOwnedDirectory(context.paths.outputDirectory, exportsRoot);
-		await assertNoReparsePointChain(
-			context.markdownUri.fsPath,
-			context.paths.outputDirectory
-		);
-		const markdownPath = await fs.promises.realpath(context.markdownUri.fsPath);
-		if (!pathIsInside(markdownPath, exportsRoot)) {
-			throw new Error('Le contexte généré sort du stockage autorisé.');
+		const workbook = await canonicalizeWorkbookUri(fromExport ? context.workbookUri : active);
+		if (workbook.fsPath !== context.workbookUri.fsPath) return unavailable();
+		const markdown = await this.readExportedContext(context, 'markdown');
+		const current = getActiveResourceUri();
+		if (this.lastContext !== context || current?.scheme !== 'file' || current.authority ||
+			current.fsPath !== active.fsPath) {
+			return unavailable();
 		}
-		const markdown = (await fs.promises.readFile(markdownPath, 'utf8')).replace(
-			/^\uFEFF/,
-			''
-		);
 		if (!markdown.trim()) {
 			throw new Error('Le contexte Markdown est vide.');
 		}
