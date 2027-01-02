@@ -26,6 +26,7 @@ try {
   const result = await build({
     stdin: {
       contents: [
+        "import './src/react/util/vscode.ts';",
         "export { default as Editor } from './src/react/view/excel/x-spreadsheet/component/editor.js';",
         "export * from './src/react/view/excel/x-spreadsheet/core/clipboard_html.js';",
         "export { default as DataProxy } from './src/react/view/excel/x-spreadsheet/core/data_proxy.js';",
@@ -67,6 +68,17 @@ try {
   await page.goto('about:blank');
   await page.route('**/*', route => route.abort());
   await page.addScriptTag({ content: result.outputFiles[0].text });
+  await page.evaluate(() => {
+    const field = document.createElement('textarea');
+    document.body.appendChild(field);
+    for (const modifier of [{ ctrlKey: true }, { metaKey: true }]) {
+      const event = new KeyboardEvent('keydown', {
+        bubbles: true, cancelable: true, code: 'KeyV', key: 'v', ...modifier,
+      });
+      if (!field.dispatchEvent(event)) throw new Error('The webview canceled native text paste');
+    }
+    field.remove();
+  });
   const checks = await page.evaluate(() => {
     const checks = [];
     const editor = new UiSecurity.Editor([], () => ({ width: 500, height: 500 }), 25);
